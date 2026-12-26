@@ -89,8 +89,11 @@ whoever pushed, the next sweep decides it again like any other, and it can merge
 - A verdict other than `escalate` removes `autopilot/escalated`. A new escalation keeps the label and edits the state
   comment, so nobody is notified twice for the same finding.
 - `attempt_cap` counts repair attempts over the life of the pull request. An update does not reset it: past the cap, an
-  updated pull request can still merge on green checks, but one that needs repair escalates.
+  updated pull request can still merge on green checks, but every `repair` verdict escalates, one from the policy table
+  included.
 - Commits the repair agent pushed before giving up are not an update.
+- The new head counts once the pull request and its branch report the same commit. Until then, and when the branch cannot
+  be read (a deleted or private fork), the pull request stays escalated.
 - `autopilot/hold` still wins.
 - An escalation by 1.5.0 or older has no recorded head. The next sweep decides it again once, except after a repair
   attempt: then it waits for a human, and so does a label without a state comment.
@@ -153,7 +156,8 @@ An entry `login@branch` admits only pull requests that App opened from that bran
 dependency updates. The default one is the weekly `flake.lock` update of
 [nix-ci](https://github.com/Zebradil/nix-ci); its App opens release pull requests too, and those stay untouched. The
 repository's `lockfile` verdict decides the update. To run nix-ci with an App of your own, list it the same way
-([ADR 0019](./adr/0019-a-bot-entry-may-name-its-branch.md)).
+([ADR 0019](./adr/0019-a-bot-entry-may-name-its-branch.md)). An entry without a login, or with nothing after the `@`,
+fails the sweep.
 
 ## Facts
 

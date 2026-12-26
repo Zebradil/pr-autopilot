@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import io
+import json
 import os
 import re
 import sys
@@ -30,7 +31,8 @@ POLICY = Policy(table={"patch": "merge", "minor": "merge", "digest": "merge",
 def pr(**kw) -> Facts:
     base = dict(
         repo="o/r", number=1, title="chore(deps): update x", author="renovate[bot]",
-        url="", head_ref="renovate/x", head_sha="new", state="OPEN", is_draft=False,
+        url="", head_ref="renovate/x", head_repo="o/r", head_sha="new", branch_sha="new",
+        state="OPEN", is_draft=False,
         mergeable="MERGEABLE", merge_state="CLEAN", labels=frozenset(),
         upgrades=(Upgrade("x", "patch", "1.0.0", "1.0.1"),),
         checks_failing=(), checks_pending=(), checks_total=3, state_comment={},
@@ -539,7 +541,7 @@ class TestSweepState(unittest.TestCase):
         def gh(*args, check=True):
             calls.append(args)
             if args[0] == "api" and "/git/ref/heads/" in args[1]:
-                return "pushed-by-agent"
+                return AGENT
             if args[:2] == ("pr", "view"):
                 return '{"state": "OPEN", "mergeStateStatus": "BLOCKED"}'
             return "https://github.com/o/r/pull/1#issuecomment-42" if args[:2] == ("pr", "comment") else ""
@@ -577,7 +579,7 @@ class TestSweepState(unittest.TestCase):
 
     def test_the_agents_own_push_is_not_an_update(self):
         calls = self.sweep(agent="true")
-        self.assertIn('"escalated_head": "pushed-by-agent"', self.bodies(calls)[-1])
+        self.assertIn(f'"escalated_head": "{AGENT}"', self.bodies(calls)[-1])
 
     def test_unchanged_escalation_writes_nothing(self):
         self.assertEqual(self.sweep(agent="", **self.ESCALATED, state_comment={"escalated_head": "new"}), [])
@@ -634,6 +636,98 @@ class TestSweepState(unittest.TestCase):
                          "1 project, 1 with changes, 0 with no changes, 0 failed")
         self.assertIsNone(parse_plan([forged], ("acme-atlantis",)))
         self.assertIn("0 with changes", parse_plan([real, forged]))
+
+
+OLD, AGENT, NEW = "0" * 40, "a" * 40, "b" * 40
+
+
+class TestHeadSources(unittest.TestCase):
+    """An escalation reopens only on evidence of a new head; missing or contradicting data keeps it."""
+
+    def sweep(self, recorded, ref, fork=None, attempts=1, policy=POLICY, **fields):
+        """One sweep over an escalated, now green PR; `ref` maps a head repository to its branch's commit."""
+        self.calls = []
+        state = {"attempts": attempts, "escalated_head": recorded}
+        payload = {
+            "number": 1, "title": "t", "author": {"login": "app/renovate"}, "state": "OPEN",
+            "body": "| Package | Update | Change |\n|---|---|---|\n| x | patch | `1.0.0` -> `1.0.1` |",
+            "labels": [{"name": Label.ESCALATED}], "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED",
+            "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            "headRefName": "renovate/x", "headRefOid": NEW,
+            "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": fork or "o"},
+            "comments": [{"url": "https://github.com/o/r/pull/1#issuecomment-42",
+                          "body": f"<!-- pr-autopilot:state {json.dumps(state)} -->"}],
+            **fields,
+        }
+
+        def gh(*args, check=True):
+            self.calls.append(args)
+            if args[0] == "api" and "/git/ref/heads/" in args[1]:
+                repo = args[1].removeprefix("repos/").split("/git/")[0]
+                if repo not in ref:
+                    raise GhError("gh: Not Found (HTTP 404)")
+                return ref[repo]
+            return json.dumps(payload) if args[:2] == ("pr", "view") else ""
+
+        with mock.patch("pr_autopilot.gh", side_effect=gh), contextlib.redirect_stderr(io.StringIO()):
+            result = sweep_repo("o/r", [1], policy, mock.Mock(dry_run=False, agent="true"))[0]
+        return result.verdict
+
+    def test_agreeing_new_head_reopens(self):
+        self.assertEqual(self.sweep(OLD, {"o/r": NEW}), "merge")
+
+    def test_a_lagging_pull_request_head_is_not_an_update(self):
+        self.assertEqual(self.sweep(AGENT, {"o/r": AGENT}, headRefOid=OLD), "escalate")
+
+    def test_an_unreadable_branch_keeps_the_escalation(self):
+        self.assertEqual(self.sweep(OLD, {}), "escalate")
+        self.assertEqual(self.sweep(OLD, {"o/r": "HTTP 200, but no commit"}), "escalate")
+
+    def test_a_fork_is_read_from_its_own_repository(self):
+        # The base repository has a branch of the same name.
+        self.assertEqual(self.sweep(OLD, {"o/r": AGENT, "fork/r": NEW}, fork="fork"), "merge")
+        self.assertEqual(self.sweep(AGENT, {"o/r": NEW, "fork/r": AGENT}, fork="fork", headRefOid=OLD), "escalate")
+
+    def test_an_unknown_head_repository_keeps_the_escalation(self):
+        self.assertEqual(self.sweep(OLD, {"o/r": NEW}, headRepository=None, headRepositoryOwner=None), "escalate")
+
+    def test_a_missing_head_keeps_the_escalation(self):
+        for head in ("", None):
+            with self.subTest(head=head):
+                self.assertEqual(self.sweep(OLD, {"o/r": NEW}, headRefOid=head), "escalate")
+
+    def test_the_cap_holds_for_a_repair_the_policy_asks_for(self):
+        repair = Policy(table={"patch": "repair"})
+        for extra in ({}, {"mergeable": "UNKNOWN"}, {"statusCheckRollup": [{"name": "ci", "status": "QUEUED"}]}):
+            with self.subTest(extra=extra), mock.patch("pr_autopilot.time.sleep"):
+                self.assertEqual(self.sweep(OLD, {"o/r": NEW}, attempts=2, policy=repair, **extra), "escalate")
+                self.assertNotIn("Repairing", "".join(a[-1] for a in self.calls))
+                self.assertIn('"attempts": 2', "".join(a[-1] for a in self.calls))
+
+    def test_capped_escalation_on_a_lagging_head_records_the_branch(self):
+        # A "fixed" repair clears the recorded head, and its push may not show on the pull request yet.
+        self.assertEqual(self.sweep(None, {"o/r": AGENT}, attempts=2, labels=[], headRefOid=OLD), "escalate")
+        self.assertIn(f'"escalated_head": "{AGENT}"', "".join(a[-1] for a in self.calls))
+
+
+class TestBotEntries(unittest.TestCase):
+    BAD = ("zebradil@", "@automation/flake-update", "@", "", "app/", "[bot]@main")
+
+    def test_a_malformed_entry_is_rejected_on_load(self):
+        for entry in self.BAD:
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "bots"):
+                    Policy.from_dict({"bots": [entry], "policy": {}})
+                path = Path(tmp, "config.toml")
+                path.write_text(f"bots = [{json.dumps(entry)}]\n")
+                with self.assertRaisesRegex(ValueError, "bots"):
+                    Operator.load(str(path))
+
+    def test_a_malformed_entry_admits_nobody(self):
+        for author, ref in (("Zebradil", "release"), ("app/zebradil", ""), ("", ""), ("", "main")):
+            with self.subTest(author=author, ref=ref):
+                facts = pr(author=author, head_ref=ref)
+                self.assertEqual(decide(facts, Policy(bots=self.BAD, table=POLICY.table))[0], IGNORE)
 
 
 class TestBehindBase(unittest.TestCase):

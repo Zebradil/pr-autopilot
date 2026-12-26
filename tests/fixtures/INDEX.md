@@ -7,7 +7,7 @@ Capture command (fields are load-bearing — keep the list in sync):
 
 ```bash
 gh pr view <number> --repo <owner/repo> \
-  --json number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefName,headRefOid,url,comments,files \
+  --json number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefName,headRefOid,headRepository,headRepositoryOwner,url,comments,files \
   > tests/fixtures/<slug>.json
 ```
 
