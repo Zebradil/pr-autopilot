@@ -15,8 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pr_autopilot import (  # noqa: E402
-    IGNORE, PLAN_CHECK, Facts, GhError, Label, Operator, Policy, PolicyMissing, Result, Upgrade, decide, facts_from_json, main,
-    parse_plan, parse_state_comment,
+    IGNORE, PLAN_CHECK, Facts, GhError, Label, Operator, Policy, PolicyMissing, Result, Upgrade, decide,
+    facts_from_json, list_bot_prs, main, parse_plan, parse_state_comment,
     parse_upgrades, report, resolve_policy, run_agent, sweep_repo, table, worst,
 )
 
@@ -30,7 +30,7 @@ POLICY = Policy(table={"patch": "merge", "minor": "merge", "digest": "merge",
 def pr(**kw) -> Facts:
     base = dict(
         repo="o/r", number=1, title="chore(deps): update x", author="renovate[bot]",
-        url="", head_ref="renovate/x", state="OPEN", is_draft=False,
+        url="", head_ref="renovate/x", head_sha="new", state="OPEN", is_draft=False,
         mergeable="MERGEABLE", merge_state="CLEAN", labels=frozenset(),
         upgrades=(Upgrade("x", "patch", "1.0.0", "1.0.1"),),
         checks_failing=(), checks_pending=(), checks_total=3, state_comment={},
@@ -83,6 +83,35 @@ class TestDecide(unittest.TestCase):
     def test_escalated_pr_is_left_alone(self):
         facts = pr(labels=frozenset({Label.ESCALATED}), checks_failing=("build",))
         self.assertEqual(decide(facts, POLICY), ("escalate", "already escalated, waiting for a human"))
+
+    def test_escalated_pr_with_a_new_head_is_decided_again(self):
+        def escalated(head="old", **kw):
+            return pr(labels=frozenset({Label.ESCALATED, *kw.pop("labels", ())}),
+                      state_comment={"escalated_head": head, **kw.pop("state", {})}, **kw)
+        self.assertEqual(self.verdict(escalated(head="new")), "escalate")
+        self.assertEqual(self.verdict(escalated()), "merge")
+        self.assertEqual(self.verdict(escalated(checks_failing=("b",))), "repair")
+        self.assertEqual(self.verdict(escalated(upgrades=(Upgrade("x", "major"),))), "escalate")
+        self.assertEqual(self.verdict(escalated(labels=(Label.HOLD,))), "hold")
+        # None: an agent ran and its last push could not be read.
+        self.assertEqual(self.verdict(escalated(head=None)), "escalate")
+
+    def test_escalation_without_a_recorded_head(self):
+        def verdict(state):
+            return self.verdict(pr(labels=frozenset({Label.ESCALATED}), state_comment=state))
+        self.assertEqual(verdict({"note": "Needs a human: conflicting"}), "merge")
+        self.assertEqual(verdict({"note": "Needs a human: major", "attempts": 1}), "escalate")
+        self.assertEqual(verdict({}), "escalate")
+
+    def test_update_does_not_buy_repairs_past_the_cap(self):
+        state = {"attempts": 2, "escalated_head": "old"}
+        for labels in (frozenset({Label.ESCALATED}), frozenset()):
+            with self.subTest(labels=labels):
+                capped = dict(labels=labels, state_comment=state)
+                self.assertEqual(self.verdict(pr(**capped)), "merge")
+                self.assertEqual(self.verdict(pr(**capped, checks_failing=("b",))), "escalate")
+                self.assertEqual(self.verdict(pr(**capped, mergeable="CONFLICTING")), "escalate")
+        self.assertEqual(self.verdict(pr(state_comment={"attempts": 2, "escalated_head": None})), "escalate")
 
     def test_human_clearance_merges_a_major(self):
         facts = pr(upgrades=(Upgrade("x", "major"),), labels=frozenset({Label.REVIEWED_OK}))
@@ -139,6 +168,25 @@ class TestDecide(unittest.TestCase):
 
     def test_human_pr_is_ignored(self):
         self.assertEqual(self.verdict(pr(author="Zebradil")), IGNORE)
+
+    def test_branch_entry_admits_only_the_app_and_only_that_branch(self):
+        flake = dict(author="app/zebradil", head_ref="automation/flake-update",
+                     upgrades=(Upgrade("flake.lock", "lockfile"),))
+        self.assertEqual(self.verdict(pr(**flake)), "merge")
+        self.assertEqual(self.verdict(pr(**{**flake, "author": "zebradil[bot]"})), "merge")
+        self.assertEqual(self.verdict(pr(**{**flake, "author": "Zebradil"})), IGNORE)
+        self.assertEqual(self.verdict(pr(**{**flake, "head_ref": "release-please--branches--main"})), IGNORE)
+        self.assertEqual(self.verdict(pr(**flake, checks_failing=("b",))), "repair")
+        self.assertEqual(self.verdict(pr(**flake, checks_total=0)), "escalate")
+
+    def test_listing_applies_the_same_allowlist(self):
+        prs = [{"number": n, "author": {"login": login}, "headRefName": ref} for n, login, ref in (
+            (1, "app/renovate", "renovate/x"),
+            (2, "app/zebradil", "automation/flake-update"),
+            (3, "app/zebradil", "release-please--branches--main"),
+            (4, "Zebradil", "automation/flake-update"))]
+        with mock.patch("pr_autopilot.gh_json", return_value=prs):
+            self.assertEqual(list_bot_prs("o/r", POLICY), [1, 2])
 
     def test_closed_pr_is_ignored(self):
         self.assertEqual(self.verdict(pr(state="CLOSED")), IGNORE)
@@ -485,15 +533,19 @@ class TestOutput(unittest.TestCase):
 class TestSweepState(unittest.TestCase):
     """The sticky state comment: one comment per PR, and nothing a later write in the sweep loses."""
 
-    def sweep(self, agent: str) -> list[tuple[str, ...]]:
+    def sweep(self, agent: str, dry_run=False, **facts) -> list[tuple[str, ...]]:
         calls = []
 
         def gh(*args, check=True):
             calls.append(args)
+            if args[0] == "api" and "/git/ref/heads/" in args[1]:
+                return "pushed-by-agent"
+            if args[:2] == ("pr", "view"):
+                return '{"state": "OPEN", "mergeStateStatus": "BLOCKED"}'
             return "https://github.com/o/r/pull/1#issuecomment-42" if args[:2] == ("pr", "comment") else ""
 
-        args = mock.Mock(dry_run=False, agent=agent)
-        with mock.patch("pr_autopilot.fetch_pr", return_value=pr(checks_failing=("build",))), \
+        args = mock.Mock(dry_run=dry_run, agent=agent)
+        with mock.patch("pr_autopilot.fetch_pr", return_value=pr(**{"checks_failing": ("build",), **facts})), \
                 mock.patch("pr_autopilot.gh", side_effect=gh), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.result = sweep_repo("o/r", [1], POLICY, args)[0]
@@ -517,6 +569,39 @@ class TestSweepState(unittest.TestCase):
         self.assertIn("repos/o/r/issues/comments/42", [a[3] for a in calls if a[:3] == ("api", "-X", "PATCH")])
         self.assertIn('"attempts": 1', self.bodies(calls)[-1])
         self.assertIn("Needs a human: agent produced no parseable result", self.bodies(calls)[-1])
+
+    ESCALATED = dict(labels=frozenset({Label.ESCALATED}))
+
+    def test_escalation_records_the_head_it_judged(self):
+        self.assertIn('"escalated_head": "new"', self.bodies(self.sweep(agent=""))[-1])
+
+    def test_the_agents_own_push_is_not_an_update(self):
+        calls = self.sweep(agent="true")
+        self.assertIn('"escalated_head": "pushed-by-agent"', self.bodies(calls)[-1])
+
+    def test_unchanged_escalation_writes_nothing(self):
+        self.assertEqual(self.sweep(agent="", **self.ESCALATED, state_comment={"escalated_head": "new"}), [])
+
+    def test_same_verdict_on_a_new_head_edits_the_comment_and_keeps_the_label(self):
+        calls = self.sweep(agent="", **self.ESCALATED, state_comment={"escalated_head": "old", "_comment_id": "42"})
+        self.assertEqual([a[:4] for a in calls], [("api", "-X", "PATCH", "repos/o/r/issues/comments/42")])
+        self.assertIn('"escalated_head": "new"', self.bodies(calls)[-1])
+
+    def test_waiting_on_a_new_head_drops_the_label_and_the_stale_note(self):
+        state = {"escalated_head": "old", "attempts": 2, "_comment_id": "42"}
+        calls = self.sweep(agent="", **self.ESCALATED, checks_failing=(), checks_pending=("b",), state_comment=state)
+        self.assertEqual(self.result.verdict, "wait")
+        self.assertNotIn("Needs a human", self.bodies(calls)[-1])
+        self.assertIn('"escalated_head": "old"', self.bodies(calls)[-1])
+        self.assertIn('"attempts": 2', self.bodies(calls)[-1])
+        self.assertIn(("--remove-label", Label.ESCALATED), [a[-2:] for a in calls])
+
+    def test_dry_run_writes_nothing_for_an_updated_escalation(self):
+        for facts in (dict(), dict(checks_failing=()), dict(checks_failing=(), checks_pending=("b",))):
+            with self.subTest(facts=facts):
+                calls = self.sweep(agent="true", dry_run=True, **self.ESCALATED,
+                                   state_comment={"escalated_head": "old", "_comment_id": "42"}, **facts)
+                self.assertEqual(calls, [])
 
     def test_state_comment_id_is_the_numeric_rest_id(self):
         state = parse_state_comment([{

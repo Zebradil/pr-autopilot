@@ -1,12 +1,13 @@
 # PR fixtures
 
-Real `gh pr view` payloads, captured 2026-09-20 from open bot PRs in the Zebradil org.
+Real `gh pr view` payloads, captured from open bot PRs in the Zebradil org, most of them on 2026-09-20 (before
+`headRefOid` joined the list).
 
 Capture command (fields are load-bearing — keep the list in sync):
 
 ```bash
 gh pr view <number> --repo <owner/repo> \
-  --json number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefName,url,comments,files \
+  --json number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,statusCheckRollup,headRefName,headRefOid,url,comments,files \
   > tests/fixtures/<slug>.json
 ```
 
@@ -25,6 +26,8 @@ gh pr view <number> --repo <owner/repo> \
 | `powerline-taskwarrior-107-python-major.json` | Zebradil/powerline-taskwarrior | #107 | Python dep major; green `CheckRun`s plus a failing `StatusContext` (`renovate/artifacts`) — overall not mergeable |
 | `tree-sitter-test_highlights-1-onboarding.json` | Zebradil/tree-sitter-test_highlights | #1 | Renovate onboarding PR — no dependency table, `<!--renovate-config-hash:...-->` marker instead of `renovate-debug` |
 | `pr-autopilot-8-pin-digest.json` | Zebradil/pr-autopilot | #8 | Digest pin — `Update` cell is `pinDigest`, `Change` has no current version (` → `fbc6f39``) |
+| `pult-22-flake-lock.json` | Zebradil/pult | #22 | `nix flake update` by the zebradil App from `automation/flake-update` — no update table, the diff is `flake.lock` alone |
+| `docs-kit-110-release-please.json` | Zebradil/docs-kit | #110 | release-please PR by the **same App** from another branch — must be ignored |
 
 ## Shapes a parser must handle
 

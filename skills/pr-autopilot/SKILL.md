@@ -151,6 +151,8 @@ You are given a pull request carrying `autopilot/escalated`. Read the sticky com
 3. Do not remove `autopilot/escalated` and do not add `autopilot/reviewed-ok`. Those labels are a human's way of
    handing control back to the autopilot; an agent adding them would turn an escalation into a merge, which is
    exactly what the design forbids (ADR 0006).
+4. Do not push to the pull request's branch unless the human asks for the fix there: a new commit makes the next sweep
+   decide the pull request again, and it may merge (ADR 0018).
 
 ## Never
 

@@ -1,6 +1,6 @@
 # pr-autopilot
 
-Unattended triage of Renovate and Dependabot pull requests, driven by a per-repository policy.
+Unattended triage of Renovate, Dependabot and `flake.lock` update pull requests, driven by a per-repository policy.
 
 A deterministic engine reads each bot pull request (which packages move, how far, what the checks say), looks the
 result up in the repository's policy table, and acts on the verdict:
@@ -11,7 +11,7 @@ result up in the repository's policy table, and acts on the verdict:
 | `gate`     | trigger a gate, re-evaluate next sweep *(planned)*      |
 | `wait`     | nothing; checks pending, retry next sweep               |
 | `repair`   | dispatch an agent to fix the failing update             |
-| `escalate` | comment with findings, label, stop; a human takes over  |
+| `escalate` | comment with findings, label, stop until a new commit    |
 | `hold`     | nothing, ever, until the label is removed               |
 
 ## Design guarantees

@@ -27,7 +27,7 @@ lockfile = "merge"
 [limits]
 max_merges    = 10   # merges per sweep
 max_repairs   = 3    # agent dispatches per sweep
-attempt_cap   = 2    # repair attempts per pull request, then escalate for good
+attempt_cap   = 2    # repair attempts per pull request, never reset; past it, a red one escalates
 lease_minutes = 30   # how long one sweep's claim on a pull request lasts; also the repair agent's time limit
 
 [repair]
