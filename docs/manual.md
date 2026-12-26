@@ -86,15 +86,17 @@ Labels are the human control surface and the only way to hand control back to th
 An escalated pull request is left alone while its head commit stays the one that was escalated. Once the head changes,
 whoever pushed, the next sweep decides it again like any other, and it can merge, be repaired or escalate:
 
-- A verdict other than `escalate` removes `autopilot/escalated`. A new escalation keeps the label and edits the state
-  comment, so nobody is notified twice for the same finding.
+- Any verdict on the new head except `hold` and `escalate` removes `autopilot/escalated`. A new escalation
+  keeps the label and edits the state comment, so nobody is notified twice for the same finding.
 - `attempt_cap` counts repair attempts over the life of the pull request. An update does not reset it: past the cap, an
   updated pull request can still merge on green checks, but every `repair` verdict escalates, one from the policy table
   included.
-- Commits the repair agent pushed before giving up are not an update.
+- What the repair agent pushed is not an update. If the sweep could not read which commit that was, only a human lifts
+  the escalation.
 - The new head counts once the pull request and its branch report the same commit. Until then, and when the branch cannot
   be read (a deleted or private fork), the pull request stays escalated.
-- `autopilot/hold` still wins.
+- A draft, `autopilot/hold` and `enabled = false` pause the pull request and leave the escalation as it is. When the
+  pause ends, an updated pull request is decided again and an unchanged one stays escalated.
 - An escalation by 1.5.0 or older has no recorded head. The next sweep decides it again once, except after a repair
   attempt: then it waits for a human, and so does a label without a state comment.
 
@@ -103,8 +105,9 @@ To hand a pull request back without a new commit, remove the label ([ADR 0018](.
 ## State
 
 Per-pull-request state lives in a sticky comment carrying a hidden JSON marker — attempt count, escalation reason, the
-head commit that was escalated, and the timestamped lease that stops a second sweep from dispatching a second agent. There is no local state file:
-a sweep from a laptop and a sweep from CI must behave identically.
+commits that were escalated and left by the repair agent, and the timestamped lease that stops a second sweep from
+dispatching a second agent. There is no local state file: a sweep from a laptop and a sweep from CI must behave
+identically.
 
 ## Triggers
 

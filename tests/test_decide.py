@@ -579,7 +579,7 @@ class TestSweepState(unittest.TestCase):
 
     def test_the_agents_own_push_is_not_an_update(self):
         calls = self.sweep(agent="true")
-        self.assertIn(f'"escalated_head": "{AGENT}"', self.bodies(calls)[-1])
+        self.assertIn(f'"agent_head": "{AGENT}"', self.bodies(calls)[-1])
 
     def test_unchanged_escalation_writes_nothing(self):
         self.assertEqual(self.sweep(agent="", **self.ESCALATED, state_comment={"escalated_head": "new"}), [])
@@ -704,10 +704,178 @@ class TestHeadSources(unittest.TestCase):
                 self.assertNotIn("Repairing", "".join(a[-1] for a in self.calls))
                 self.assertIn('"attempts": 2', "".join(a[-1] for a in self.calls))
 
-    def test_capped_escalation_on_a_lagging_head_records_the_branch(self):
-        # A "fixed" repair clears the recorded head, and its push may not show on the pull request yet.
-        self.assertEqual(self.sweep(None, {"o/r": AGENT}, attempts=2, labels=[], headRefOid=OLD), "escalate")
-        self.assertIn(f'"escalated_head": "{AGENT}"', "".join(a[-1] for a in self.calls))
+
+class FakePullRequest:
+    """One pull request on GitHub, kept between sweeps: what a sweep writes is what the next one reads."""
+
+    def __init__(self, **fields):
+        self.head = self.branch = OLD
+        self.author, self.state, self.draft = "app/renovate", "OPEN", False
+        self.labels, self.comment, self.checks = set(), None, "FAILURE"
+        self.__dict__.update(fields)
+
+    def push(self, sha, visible=True, checks="SUCCESS"):
+        """`visible=False` is the lag: the branch has the commit, the pull request does not show it yet."""
+        self.branch = sha
+        if visible:
+            self.head, self.checks = sha, checks
+
+    def gh(self, *args, check=True):
+        if args[:2] == ("pr", "view"):
+            rollup = [{"name": "ci", "status": "COMPLETED", "conclusion": self.checks}] if self.checks else []
+            return json.dumps({
+                "number": 1, "title": "t", "author": {"login": self.author}, "state": self.state,
+                "body": "| Package | Update | Change |\n|---|---|---|\n| x | patch | `1.0.0` -> `1.0.1` |",
+                "isDraft": self.draft, "labels": [{"name": l} for l in self.labels],
+                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup,
+                "headRefName": "renovate/x", "headRefOid": self.head,
+                "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": "o"},
+                "comments": [{"url": "https://github.com/o/r/pull/1#issuecomment-42", "body": self.comment}]
+                if self.comment else [],
+            })
+        if args[:2] == ("pr", "merge"):
+            self.state = "MERGED"
+        elif args[:2] == ("pr", "edit"):
+            for flag, label in zip(args, args[1:]):
+                if flag == "--add-label":
+                    self.labels.add(label)
+                elif flag == "--remove-label":
+                    self.labels.discard(label)
+        elif args[:2] == ("pr", "comment"):
+            self.comment = args[-1]
+            return "https://github.com/o/r/pull/1#issuecomment-42"
+        elif args[:3] == ("api", "-X", "PATCH"):
+            self.comment = args[-1].removeprefix("body=")
+        elif args[0] == "api" and "/git/ref/heads/" in args[1]:
+            return self.branch
+        return ""
+
+    def sweep(self, policy=POLICY, agent=None) -> str:
+        """The verdict of one sweep. `agent` is called as the repair agent and returns its outcome."""
+        def run_agent(*_):
+            return json.dumps({"outcome": agent(), "summary": "s"})
+
+        args = mock.Mock(dry_run=False, agent="agent" if agent else "")
+        with mock.patch("pr_autopilot.gh", side_effect=self.gh), \
+                mock.patch("pr_autopilot.run_agent", side_effect=run_agent), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return sweep_repo("o/r", [1], policy, args)[0].verdict
+
+
+class TestSweepSequences(unittest.TestCase):
+    """ADR 0018 over several sweeps: an escalation ends with a confirmed update or a human, nothing else."""
+
+    # Each suspends a pull request; `policy` is what the sweep runs with meanwhile.
+    PAUSES = {
+        "draft": (lambda p, on: setattr(p, "draft", on), POLICY),
+        "hold": (lambda p, on: (p.labels.add if on else p.labels.discard)(Label.HOLD), POLICY),
+        "disabled": (lambda p, on: None, Policy(enabled=False)),
+        "not allowlisted": (lambda p, on: None, Policy(bots=("dependabot",))),
+    }
+
+    def pause(self, name):
+        """An escalated pull request, paused, that would merge if the escalation were gone."""
+        toggle, policy = self.PAUSES[name]
+        p = FakePullRequest()
+        self.assertEqual(p.sweep(), "escalate")
+        p.checks = "SUCCESS"  # rerun on the same commit
+        toggle(p, True)
+        return p, policy, p.comment, lambda: toggle(p, False)
+
+    def test_a_pause_does_not_clear_an_escalation(self):
+        for name in self.PAUSES:
+            with self.subTest(pause=name):
+                p, policy, recorded, resume = self.pause(name)
+                self.assertNotEqual(p.sweep(policy), "escalate")
+                self.assertIn(Label.ESCALATED, p.labels)
+                self.assertEqual(p.comment, recorded)
+                resume()
+                self.assertEqual(p.sweep(), "escalate")
+
+    def test_an_update_during_a_pause_is_decided_after_it(self):
+        for name in self.PAUSES:
+            with self.subTest(pause=name):
+                p, policy, recorded, resume = self.pause(name)
+                p.push(NEW)
+                p.sweep(policy)
+                self.assertIn(Label.ESCALATED, p.labels)
+                self.assertEqual(p.comment, recorded)
+                resume()
+                self.assertEqual(p.sweep(), "merge")
+
+    def test_an_update_undone_during_a_pause_is_none(self):
+        for name in self.PAUSES:
+            with self.subTest(pause=name):
+                p, policy, _, resume = self.pause(name)
+                p.push(NEW)
+                p.sweep(policy)
+                p.push(OLD)
+                resume()
+                self.assertEqual(p.sweep(), "escalate")
+
+    def test_a_human_removing_the_label_lifts_the_escalation(self):
+        for name in self.PAUSES:
+            with self.subTest(pause=name):
+                p, policy, _, resume = self.pause(name)
+                p.sweep(policy)
+                p.labels.discard(Label.ESCALATED)
+                p.sweep(policy)
+                resume()
+                self.assertEqual(p.sweep(), "merge")
+
+    def test_a_commit_nobody_judged_is_an_update_despite_an_earlier_repair(self):
+        p = FakePullRequest()
+
+        def agent():
+            p.push(AGENT)
+            return "fixed"
+        self.assertEqual(p.sweep(agent=agent), "wait")
+        p.checks = ""  # escalates: no checks ran
+        p.push(NEW, visible=False)
+        self.assertEqual(p.sweep(), "escalate")
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "merge")
+
+    def test_a_fixing_push_that_shows_late_is_not_an_update(self):
+        p = FakePullRequest()
+
+        def agent():
+            p.push(AGENT, visible=False)
+            return "fixed"
+        once = dataclasses.replace(POLICY, attempt_cap=1)
+        self.assertEqual(p.sweep(once, agent), "wait")
+        self.assertEqual(p.sweep(once, agent), "escalate")
+        p.push(AGENT)
+        self.assertEqual(p.sweep(once, agent), "escalate")
+        p.push(NEW)
+        self.assertEqual(p.sweep(once, agent), "merge")
+
+    def test_a_failed_repairs_push_is_not_an_update(self):
+        for visible in (True, False):
+            with self.subTest(visible=visible):
+                p = FakePullRequest()
+
+                def agent():
+                    p.push(AGENT, visible)
+                    return "gave-up"
+                self.assertEqual(p.sweep(agent=agent), "escalate")
+                self.assertEqual(p.sweep(), "escalate")
+                p.push(AGENT)
+                self.assertEqual(p.sweep(), "escalate")
+                p.push(NEW)
+                self.assertEqual(p.sweep(), "merge")
+
+    def test_an_unknown_agent_push_waits_for_a_human(self):
+        p = FakePullRequest()
+
+        def agent():
+            p.branch = "HTTP 502"
+            return "gave-up"
+        self.assertEqual(p.sweep(agent=agent), "escalate")
+        p.push(AGENT)
+        self.assertEqual(p.sweep(), "escalate")
+        p.labels.discard(Label.ESCALATED)
+        self.assertEqual(p.sweep(), "merge")
 
 
 class TestBotEntries(unittest.TestCase):

@@ -186,12 +186,9 @@ class Facts:
             # Escalated by 1.5.0 or older. Without a repair attempt that was a plain policy verdict,
             # safe to derive again; with one it may be the agent's, which only a human lifts.
             return bool(self.state_comment) and not self.attempts
-        return self.state_comment["escalated_head"] not in (None, self.head_sha)
-
-    @property
-    def judged_head(self) -> str | None:
-        """What an escalation records. Once an agent ran, its last push may be missing from `head_sha`."""
-        return (self.branch_sha if self.attempts else self.head_sha) or None
+        # None is a commit we could not learn, which may be this one.
+        known = (self.state_comment["escalated_head"], self.state_comment.get("agent_head", ""))
+        return None not in known and self.head_sha not in known
 
 
 def check_lists(rollup) -> tuple[list[str], list[str]]:
@@ -896,9 +893,12 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
     return False, f"not merged: {out or after['mergeStateStatus']}"
 
 
-def sync_labels(facts: Facts, verdict: str, dry_run: bool) -> None:
+def sync_labels(facts: Facts, verdict: str, reopened: bool, dry_run: bool) -> None:
+    """Make the engine's labels match the verdict. Only an update takes back an escalation (ADR 0018)."""
     wanted = VERDICT_LABEL.get(verdict)
-    ours = {Label.ESCALATED, Label.REPAIRING, Label.GATED}
+    ours = {Label.REPAIRING, Label.GATED}
+    if reopened and verdict not in ("hold", IGNORE):
+        ours.add(Label.ESCALATED)
     add = {wanted} - facts.labels if wanted else set()
     remove = (facts.labels & ours) - ({wanted} if wanted else set())
     if not add and not remove or dry_run:
@@ -957,13 +957,10 @@ def write_state(facts: Facts, dry_run: bool, **updates) -> None:
 
 def dispatch_repair(
     facts: Facts, policy: Policy, reason: str, agent_command: str, dry_run: bool
-) -> tuple[str, str, str | None]:
-    """Run the configured agent on one PR. ADR 0011: it edits code, we own GitHub state.
-
-    Returns (verdict, outcome, head to record if this escalates).
-    """
+) -> tuple[str, str]:
+    """Run the configured agent on one PR. ADR 0011: it edits code, we own GitHub state."""
     if not agent_command:
-        return "escalate", "repair needed but no agent configured", facts.judged_head
+        return "escalate", "repair needed but no agent configured"
     lease = (
         datetime.now(timezone.utc) + timedelta(minutes=policy.lease_minutes)
     ).isoformat(timespec="seconds")
@@ -973,11 +970,12 @@ def dispatch_repair(
         attempts=facts.attempts + 1,
         lease_until=lease,
         escalated_head=None,
+        agent_head=None,
         note=f"Repairing: {reason}",
     )
     prompt = render_prompt(facts, reason, policy)
     if dry_run:
-        return "repair", "would dispatch agent", None
+        return "repair", "would dispatch agent"
     progress(f"  #{facts.number}: running agent to repair it")
     stdout = run_agent(agent_command, prompt, facts.number, policy.lease_minutes * 60)
     if stdout is None:
@@ -987,11 +985,10 @@ def dispatch_repair(
         }
     else:
         result = parse_agent_result(stdout)
-    write_state(facts, dry_run, lease_until=None, note=result["summary"])
+    write_state(facts, dry_run, lease_until=None, agent_head=branch_head(facts), note=result["summary"])
     if result["outcome"] == "fixed":
-        return "wait", f"agent fixed: {result['summary']}", None
-    # Read again: the agent may have pushed before giving up.
-    return worst("escalate", result.get("verdict_floor", "escalate")), result["summary"], branch_head(facts)
+        return "wait", f"agent fixed: {result['summary']}"
+    return worst("escalate", result.get("verdict_floor", "escalate")), result["summary"]
 
 
 def branch_head(facts: Facts) -> str | None:
@@ -1086,11 +1083,11 @@ def render_prompt(facts: Facts, reason: str, policy: Policy) -> str:
     )
 
 
-def escalate(facts: Facts, reason: str, head: str | None, dry_run: bool) -> None:
+def escalate(facts: Facts, reason: str, dry_run: bool) -> None:
     write_state(
         facts,
         dry_run,
-        escalated_head=head,
+        escalated_head=facts.head_sha or None,
         note=f"Needs a human: {reason}\n\n"
         f"Remove `{Label.ESCALATED}` and add `{Label.REVIEWED_OK}` to let the autopilot merge it.",
     )
@@ -1116,8 +1113,8 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
         facts = fetch_pr(repo, number, policy.atlantis)
         verdict, reason = decide(facts, policy)
         outcome = "no action"
-        head = facts.judged_head
-        reopened = Label.ESCALATED in facts.labels and facts.updated
+        # A draft is not judged yet, so its escalation stands until it is.
+        reopened = Label.ESCALATED in facts.labels and facts.updated and not facts.is_draft
 
         if verdict == "merge":
             if merged >= policy.max_merges:
@@ -1132,22 +1129,22 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
                 verdict, reason, outcome = "wait", "max_repairs reached", "deferred"
             else:
                 repairs += 1
-                verdict, outcome, head = dispatch_repair(
+                verdict, outcome = dispatch_repair(
                     facts, policy, reason, args.agent, args.dry_run
                 )
 
         # After the branches above: a repair that could not run or did not fix it escalates too.
         if verdict == "escalate" and (reopened or Label.ESCALATED not in facts.labels):
             if outcome == "no action":
-                escalate(facts, reason, head, args.dry_run)
+                escalate(facts, reason, args.dry_run)
                 outcome = "would escalate" if args.dry_run else "escalated"
             else:
-                escalate(facts, f"{outcome}\n\n{reason}", head, args.dry_run)
+                escalate(facts, f"{outcome}\n\n{reason}", args.dry_run)
         elif reopened and facts.updated and verdict in ("merge", "wait", "gate"):
             # Not after a repair, which leaves its own note and clears `updated`.
             write_state(facts, args.dry_run, note="Updated since the escalation; the autopilot took it up again.")
 
-        sync_labels(facts, verdict, args.dry_run)
+        sync_labels(facts, verdict, reopened, args.dry_run)
         progress(
             f"  [{i}/{len(numbers)}] #{number} "
             f"{paint(verdict, VERDICT_COLOURS.get(verdict, '0'), sys.stderr)} -> {outcome}"
