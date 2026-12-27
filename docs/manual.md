@@ -13,10 +13,10 @@ request gets a new verdict (see **Escalation**).
 |---|---|---|
 | `merge` | Policy allows this update and the checks agree | Approve, merge, delete branch |
 | `gate` | A gate must be satisfied first | Trigger the gate, re-evaluate next sweep |
-| `wait` | Checks pending, or mergeability unknown | Nothing; retry next sweep |
+| `wait` | Checks pending, draft, or mergeability unknown | Retry next sweep |
 | `repair` | Checks failed and policy allows an attempted fix | Dispatch the agent |
 | `escalate` | A human is needed | Comment with findings, label, stop until the head changes |
-| `hold` | Hands off | Nothing, ever, until the label is removed |
+| `hold` | Repository or pull request paused | Wait for the pause to end |
 
 `ignore` covers pull requests that are not from an allowlisted bot, or not from the branch its entry names. There is deliberately no verdict that closes a
 pull request: a closed Renovate pull request comes back, and dropping an update is a human decision.
@@ -66,8 +66,10 @@ A table under `[policy]` is keyed by manager: Renovate's manager name from the m
 `github_actions`). An upgrade whose manager is unknown — an older marker, a body table, a lock-file-only diff —
 uses `[policy]` alone.
 
-Setting `enabled = false` stops all action on the repository. Labelling a single pull request `autopilot/hold` stops
-all action on that pull request.
+Setting `enabled = false` pauses the repository. Labelling a single pull request `autopilot/hold` pauses that pull
+request. Even during a pause, a live sweep switches off auto-merge left on by its own GitHub App
+([ADR 0021](./adr/0021-only-a-sweep-merges.md)). If cleanup fails, the sweep reports the error and defers the pull
+request to the next sweep.
 
 ## Labels
 
@@ -75,7 +77,7 @@ Labels are the human control surface and the only way to hand control back to th
 
 | Label | Set by | Meaning |
 |---|---|---|
-| `autopilot/hold` | human | Never touch this pull request |
+| `autopilot/hold` | human | Pause this pull request except for auto-merge cleanup |
 | `autopilot/escalated` | engine | Needs a human; the autopilot has stopped until a new commit |
 | `autopilot/repairing` | engine | An agent holds a lease on this pull request |
 | `autopilot/gated` | engine | Waiting on a gate |
@@ -83,7 +85,7 @@ Labels are the human control surface and the only way to hand control back to th
 
 ## Escalation
 
-An escalated pull request is left alone while its head commit stays the one that was escalated. Once the head changes,
+Only auto-merge cleanup runs while the head stays at the escalated commit. Once the head changes,
 whoever pushed, the next sweep decides it again like any other, and it can merge, be repaired or escalate:
 
 - Any verdict on the new head except `hold` and `escalate` removes `autopilot/escalated`. A new escalation
@@ -523,8 +525,9 @@ commit — but a repair agent pushes ordinary commits to the bot's branch, which
 verify before relying on it).
 
 **Merging happens only in a sweep** ([ADR 0021](./adr/0021-only-a-sweep-merges.md)). When GitHub blocks a merge, the
-sweep reports `blocked` and the next one tries again; it never leaves GitHub's auto-merge on. Auto-merge that a person or
-another App enabled stays on, and then the engine's approval can be what lets GitHub merge. That approval survives a
+sweep retries once after 3 seconds. If GitHub still blocks the merge, the sweep reports `blocked` and the next one tries
+again. The engine never enables auto-merge. It targets only its own App's requests for cleanup. If a person or another
+App enables auto-merge, the engine's approval can be what lets GitHub merge. That approval survives a
 push, so where Renovate's automerge is on, also dismiss stale approvals on push. Otherwise a later push can merge
 without a verdict.
 
