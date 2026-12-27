@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.2](https://github.com/Zebradil/pr-autopilot/compare/v1.6.1...v1.6.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* accept pull requests from GitHub Apps only ([#55](https://github.com/Zebradil/pr-autopilot/issues/55)) ([ed14649](https://github.com/Zebradil/pr-autopilot/commit/ed146499b3a1930b743ae60cedcb9ac7e6a604ef))
+
 ## [1.6.1](https://github.com/Zebradil/pr-autopilot/compare/v1.6.0...v1.6.1) (2026-12-27)
 
 
