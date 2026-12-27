@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.6.1](https://github.com/Zebradil/pr-autopilot/compare/v1.6.0...v1.6.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* count reviewed-ok only for the commit it was added on ([#52](https://github.com/Zebradil/pr-autopilot/issues/52)) ([da5c51f](https://github.com/Zebradil/pr-autopilot/commit/da5c51fe4661ee0da55a23983507dff3abcbeb0b))
+* merge only in a sweep, never through auto-merge ([#54](https://github.com/Zebradil/pr-autopilot/issues/54)) ([5b96f0b](https://github.com/Zebradil/pr-autopilot/commit/5b96f0b4474e840d416ff8f181810f6342099877))
+
 ## [1.6.0](https://github.com/Zebradil/pr-autopilot/compare/v1.5.0...v1.6.0) (2026-12-27)
 
 
