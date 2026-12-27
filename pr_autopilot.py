@@ -174,13 +174,14 @@ class Facts:
         return int(self.state_comment.get("attempts", 0))
 
     @property
-    def updated(self) -> bool:
-        """The head moved since the pull request was escalated; the repair agent's pushes do not count.
+    def head_confirmed(self) -> bool:
+        """The branch agrees. A pull request's head lags behind a push, so on its own it can be an old commit."""
+        return bool(self.head_sha) and self.head_sha == self.branch_sha
 
-        The pull request's head lags behind a push, so on its own it can show a commit older than the
-        recorded one. Only a head the branch confirms is evidence.
-        """
-        if not self.head_sha or self.head_sha != self.branch_sha:
+    @property
+    def updated(self) -> bool:
+        """The head moved since the pull request was escalated; the repair agent's pushes do not count."""
+        if not self.head_confirmed:
             return False
         if "escalated_head" not in self.state_comment:
             # Escalated by 1.5.0 or older. Without a repair attempt that was a plain policy verdict,
@@ -792,7 +793,21 @@ def fetch_pr(repo: str, number: int, atlantis: tuple[str, ...] = ()) -> Facts:
     facts = facts_from_json(repo, pr, atlantis)
     if facts.state_comment:
         facts = dataclasses.replace(facts, branch_sha=branch_head(facts))
+        forget_unread_push(facts)
     return facts
+
+
+def forget_unread_push(facts: Facts) -> None:
+    """Drop the marker of an agent push we could not read, once it can no longer be mistaken for an update.
+
+    It binds as long as the escalation stands. Without the label, either a human lifted the escalation
+    (a repair clears `escalated_head`, so one is recorded only if the repair's own escalation followed),
+    or the repair was a fix, and the branch as read now already includes its push.
+    """
+    state = facts.state_comment
+    if state.get("agent_head", "") is None and Label.ESCALATED not in facts.labels:
+        if state.get("escalated_head") or facts.head_confirmed:
+            del state["agent_head"]
 
 
 def add_plan_description(repo: str, number: int, pr: dict) -> None:

@@ -638,7 +638,7 @@ class TestSweepState(unittest.TestCase):
         self.assertIn("0 with changes", parse_plan([real, forged]))
 
 
-OLD, AGENT, NEW = "0" * 40, "a" * 40, "b" * 40
+OLD, AGENT, NEW, NEWER = "0" * 40, "a" * 40, "b" * 40, "c" * 40
 
 
 class TestHeadSources(unittest.TestCase):
@@ -875,6 +875,76 @@ class TestSweepSequences(unittest.TestCase):
         p.push(AGENT)
         self.assertEqual(p.sweep(), "escalate")
         p.labels.discard(Label.ESCALATED)
+        self.assertEqual(p.sweep(), "merge")
+
+
+class TestStaleAgentCommit(unittest.TestCase):
+    """What a repair recorded binds its own escalation, not the ones that follow."""
+
+    ONCE = dataclasses.replace(POLICY, attempt_cap=1)
+
+    def repaired(self, outcome, readable=False, visible=True):
+        """A pull request right after a repair; `readable=False` fails the lookup of the agent's commit."""
+        p = FakePullRequest()
+
+        def agent():
+            p.push(AGENT, visible, checks="FAILURE")
+            if not readable:
+                p.branch = "HTTP 502"
+            return outcome
+        self.assertEqual(p.sweep(self.ONCE, agent), "wait" if outcome == "fixed" else "escalate")
+        p.branch = AGENT
+        return p
+
+    def test_a_human_lifting_the_escalation_settles_an_unread_commit(self):
+        p = self.repaired("gave-up")
+        self.assertEqual(p.sweep(), "escalate")
+        p.labels.discard(Label.ESCALATED)
+        p.push(NEW, checks="FAILURE")
+        self.assertEqual(p.sweep(), "escalate")
+        p.push(NEWER)
+        self.assertEqual(p.sweep(), "merge")
+
+    def test_it_settles_when_the_later_escalation_is_on_a_lagging_head(self):
+        p = self.repaired("gave-up")
+        p.labels.discard(Label.ESCALATED)
+        p.push(NEW, visible=False)
+        self.assertEqual(p.sweep(), "escalate")
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "merge")
+
+    def test_it_settles_before_the_cap_is_checked(self):
+        p = self.repaired("gave-up")
+        p.labels.discard(Label.ESCALATED)
+        p.push(NEW)
+        self.assertEqual(p.sweep(self.ONCE), "merge")
+
+    def test_an_unread_commit_binds_while_its_escalation_stands(self):
+        p = self.repaired("gave-up")
+        for sha in (AGENT, NEW):
+            p.push(sha)
+            self.assertEqual(p.sweep(), "escalate")
+
+    def test_an_unread_fix_is_settled_by_the_next_confirmed_head(self):
+        p = self.repaired("fixed")
+        self.assertEqual(p.sweep(self.ONCE), "escalate")
+        p.push(NEW)
+        self.assertEqual(p.sweep(self.ONCE), "merge")
+
+    def test_an_unread_fix_that_shows_late_is_not_an_update(self):
+        p = self.repaired("fixed", visible=False)
+        self.assertEqual(p.sweep(self.ONCE), "escalate")
+        p.push(AGENT)
+        self.assertEqual(p.sweep(self.ONCE), "escalate")
+
+    def test_a_known_commit_binds_nothing_but_itself(self):
+        p = self.repaired("gave-up", readable=True)
+        p.labels.discard(Label.ESCALATED)
+        p.push(NEW, checks="FAILURE")
+        self.assertEqual(p.sweep(), "escalate")
+        p.push(AGENT)
+        self.assertEqual(p.sweep(), "escalate")
+        p.push(NEWER)
         self.assertEqual(p.sweep(), "merge")
 
 

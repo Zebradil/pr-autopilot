@@ -92,7 +92,7 @@ whoever pushed, the next sweep decides it again like any other, and it can merge
   updated pull request can still merge on green checks, but every `repair` verdict escalates, one from the policy table
   included.
 - What the repair agent pushed is not an update. If the sweep could not read which commit that was, only a human lifts
-  the escalation.
+  that escalation; later ones are not affected.
 - The new head counts once the pull request and its branch report the same commit. Until then, and when the branch cannot
   be read (a deleted or private fork), the pull request stays escalated.
 - A draft, `autopilot/hold` and `enabled = false` pause the pull request and leave the escalation as it is. When the
