@@ -38,7 +38,7 @@ DEFAULT_BOTS = ("renovate", "dependabot", "zebradil@automation/flake-update")
 PR_FIELDS = (
     "number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,"
     "statusCheckRollup,headRefName,headRefOid,headRepository,headRepositoryOwner,"
-    "url,comments,files"
+    "autoMergeRequest,url,comments,files"
 )
 
 FAILING_CONCLUSIONS = {
@@ -170,6 +170,7 @@ class Facts:
     branch_sha: str | None = None
     # `reviewed-ok` was added after the head was pushed (ADR 0020). None: no label, or the order is unknown.
     cleared: bool | None = None
+    auto_merge: dict | None = None
 
     @property
     def attempts(self) -> int:
@@ -467,6 +468,7 @@ def facts_from_json(repo: str, pr: dict, atlantis: tuple[str, ...] = ()) -> Fact
             for c in pr.get("statusCheckRollup") or []
         ),
         plan=parse_plan(pr.get("comments"), atlantis),
+        auto_merge=pr.get("autoMergeRequest"),
     )
 
 
@@ -912,21 +914,8 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
         "--approve",
         check=False,
     )
-    # Auto-merge would take later pushes along, which a clearance does not cover.
-    auto = () if facts.cleared else ("--auto",)
-    out = gh(
-        "pr",
-        "merge",
-        str(facts.number),
-        "--repo",
-        facts.repo,
-        "--squash",
-        *auto,
-        "--delete-branch",
-        *pin,
-        check=False,
-    )
-    if re.search(r"auto.?merge", out, re.I):
+    # Never `--auto`: it outlives the sweep and merges whatever is pushed later (ADR 0021).
+    for retry in (True, False):
         out = gh(
             "pr",
             "merge",
@@ -938,19 +927,23 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
             *pin,
             check=False,
         )
-    after = gh_json(
-        "pr",
-        "view",
-        str(facts.number),
-        "--repo",
-        facts.repo,
-        "--json",
-        "state,mergeStateStatus",
-    )
+        after = gh_json(
+            "pr",
+            "view",
+            str(facts.number),
+            "--repo",
+            facts.repo,
+            "--json",
+            "state,mergeStateStatus",
+        )
+        if after["state"] == "MERGED" or after["mergeStateStatus"] not in ("BLOCKED", "UNKNOWN"):
+            break
+        if retry:
+            time.sleep(3)  # GitHub may not count the approval yet
     if after["state"] == "MERGED":
         return True, "merged"
-    if after["mergeStateStatus"] == "BLOCKED":
-        return False, "blocked (approved; likely requires a human review)"
+    if after["mergeStateStatus"] == "BLOCKED" and "merge queue" not in out:
+        return False, "blocked (approved; needs a human review or a required check), next sweep tries again"
     if after["mergeStateStatus"] == "BEHIND":
         # Strict status checks: an earlier merge in this sweep moved the base. Merging the base in
         # restarts the checks, and the next sweep merges on green. GitHub refuses on a conflict.
@@ -960,8 +953,29 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
             return False, f"not merged: BEHIND; update-branch failed: {e}"
         if facts.cleared:
             return False, f"behind base; branch updated, which needs `{Label.REVIEWED_OK}` again"
-        return False, "behind base; branch updated, merges once checks pass"
+        return False, "behind base; branch updated, next sweep merges it if checks pass"
     return False, f"not merged: {out or after['mergeStateStatus']}"
+
+
+def disarm_auto_merge(facts: Facts) -> str:
+    """Return a reason to stop the sweep for this PR if cleanup fails."""
+    request = facts.auto_merge or {}
+    owner = (request.get("enabledBy") or {}).get("login") or ""
+    if not owner.startswith("app/"):
+        return ""
+    try:
+        me = gh_json("api", "graphql", "-f", "query={viewer{login}}")["data"]["viewer"]["login"]
+        if bot_name(me) != bot_name(owner) or not me.endswith("[bot]"):
+            return ""
+        # GitHub cancels by PR ID alone. Recheck the owner and enabledAt as close to cancellation as possible.
+        current = gh_json("pr", "view", str(facts.number), "--repo", facts.repo, "--json", "autoMergeRequest")
+        if not request.get("enabledAt") or current["autoMergeRequest"] != request:
+            return "auto-merge request changed or lacks a timestamp, deferred to next sweep"
+        gh("pr", "merge", str(facts.number), "--repo", facts.repo, "--disable-auto")
+        progress(f"  #{facts.number}: switched off auto-merge left on by an earlier sweep")
+    except (GhError, ValueError, LookupError, TypeError) as err:
+        return f"could not check or switch off auto-merge by {owner}, deferred to next sweep: {err}"
+    return ""
 
 
 def sync_labels(facts: Facts, verdict: str, reopened: bool, lapsed: bool, dry_run: bool) -> None:
@@ -1199,6 +1213,12 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
     for i, number in enumerate(numbers, 1):
         facts = fetch_pr(repo, number, policy.atlantis)
         verdict, reason = decide(facts, policy)
+        if verdict != IGNORE and not args.dry_run:
+            failure = disarm_auto_merge(facts)
+            if failure:
+                progress(f"  [{i}/{len(numbers)}] #{number} -> {failure}")
+                results.append(Result(repo, number, facts.title, verdict, reason, failure))
+                continue
         outcome = "no action"
         # A draft is not judged yet, so its escalation stands until it is.
         reopened = Label.ESCALATED in facts.labels and facts.updated and not facts.is_draft

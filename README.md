@@ -9,10 +9,13 @@ result up in the repository's policy table, and acts on the verdict:
 | ---------- | ------------------------------------------------------- |
 | `merge`    | approve, merge, delete branch                           |
 | `gate`     | trigger a gate, re-evaluate next sweep *(planned)*      |
-| `wait`     | nothing; checks pending, retry next sweep               |
+| `wait`     | retry next sweep                                        |
 | `repair`   | dispatch an agent to fix the failing update             |
 | `escalate` | comment with findings, label, stop until a new commit    |
-| `hold`     | nothing, ever, until the label is removed               |
+| `hold`     | pause until the label is removed or policy is enabled   |
+
+Even during a pause, a sweep switches off auto-merge left on by its own GitHub App. If cleanup fails, the sweep
+defers that pull request and reports why. See [ADR 0021](./docs/adr/0021-only-a-sweep-merges.md).
 
 ## Design guarantees
 

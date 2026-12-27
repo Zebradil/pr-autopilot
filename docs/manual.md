@@ -13,10 +13,10 @@ request gets a new verdict (see **Escalation**).
 |---|---|---|
 | `merge` | Policy allows this update and the checks agree | Approve, merge, delete branch |
 | `gate` | A gate must be satisfied first | Trigger the gate, re-evaluate next sweep |
-| `wait` | Checks pending, or mergeability unknown | Nothing; retry next sweep |
+| `wait` | Checks pending, draft, or mergeability unknown | Retry next sweep |
 | `repair` | Checks failed and policy allows an attempted fix | Dispatch the agent |
 | `escalate` | A human is needed | Comment with findings, label, stop until the head changes |
-| `hold` | Hands off | Nothing, ever, until the label is removed |
+| `hold` | Repository or pull request paused | Wait for the pause to end |
 
 `ignore` covers pull requests that are not from an allowlisted bot, or not from the branch its entry names. There is deliberately no verdict that closes a
 pull request: a closed Renovate pull request comes back, and dropping an update is a human decision.
@@ -66,8 +66,10 @@ A table under `[policy]` is keyed by manager: Renovate's manager name from the m
 `github_actions`). An upgrade whose manager is unknown — an older marker, a body table, a lock-file-only diff —
 uses `[policy]` alone.
 
-Setting `enabled = false` stops all action on the repository. Labelling a single pull request `autopilot/hold` stops
-all action on that pull request.
+Setting `enabled = false` pauses the repository. Labelling a single pull request `autopilot/hold` pauses that pull
+request. Even during a pause, a live sweep switches off auto-merge left on by its own GitHub App
+([ADR 0021](./adr/0021-only-a-sweep-merges.md)). If cleanup fails, the sweep reports the error and defers the pull
+request to the next sweep.
 
 ## Labels
 
@@ -75,7 +77,7 @@ Labels are the human control surface and the only way to hand control back to th
 
 | Label | Set by | Meaning |
 |---|---|---|
-| `autopilot/hold` | human | Never touch this pull request |
+| `autopilot/hold` | human | Pause this pull request except for auto-merge cleanup |
 | `autopilot/escalated` | engine | Needs a human; the autopilot has stopped until a new commit |
 | `autopilot/repairing` | engine | An agent holds a lease on this pull request |
 | `autopilot/gated` | engine | Waiting on a gate |
@@ -83,7 +85,7 @@ Labels are the human control surface and the only way to hand control back to th
 
 ## Escalation
 
-An escalated pull request is left alone while its head commit stays the one that was escalated. Once the head changes,
+Only auto-merge cleanup runs while the head stays at the escalated commit. Once the head changes,
 whoever pushed, the next sweep decides it again like any other, and it can merge, be repaired or escalate:
 
 - Any verdict on the new head except `hold` and `escalate` removes `autopilot/escalated`. A new escalation
@@ -508,7 +510,8 @@ What has to hold for the autopilot to merge:
 | Require a pull request, N approvals | Fine — the App's review counts, and the bot is the author.  |
 | Require status checks to pass       | Fine, and wanted ([ADR 0008](./adr/0008-checks-are-the-contract.md)). |
 | Require branches to be up to date   | Fine — a pull request left behind by an earlier merge gets the base merged in (`gh pr update-branch`) and merges on a later sweep once its checks pass (one cleared with `autopilot/reviewed-ok` needs the label again); a conflict leaves it for the bot to rebase. With Renovate, list the autopilot in `gitIgnoredAuthors` (below). |
-| Dismiss stale approvals on push     | Fine — the next sweep re-approves.                          |
+| Dismiss stale approvals on push     | Fine — the next sweep re-approves. Wanted where Renovate's own automerge is on (below). |
+| Require merge queue                 | Blocks every merge: `gh` refuses to queue a pull request with `--delete-branch`, and the sweep reports that. |
 | Require linear history              | Fine — the engine merges with `--squash`.                   |
 | Restrict who can push or merge      | The App must be an allowed or bypass actor.                 |
 | Require review from Code Owners     | Blocks every merge.                                         |
@@ -516,12 +519,20 @@ What has to hold for the autopilot to merge:
 
 The last two are worth spelling out. **Code owner review** cannot be satisfied by the autopilot at all: CODEOWNERS
 takes users and teams, not Apps (believed correct, verify before relying on it), so a merge verdict approves and
-then sits at `blocked (approved; likely requires a human review)`. Either exempt bot pull requests from the rule or
+then sits at `blocked (approved; needs a human review or a required check), next sweep tries again`. Either exempt bot pull requests from the rule or
 accept that this repository is a reporting tool. **Signed commits** leave merging intact — GitHub signs the squash
 commit — but a repair agent pushes ordinary commits to the bot's branch, which the rule rejects (believed correct,
 verify before relying on it).
 
-**Up-to-date branches** need one change on the Renovate side. When the sweep merges the base into a pull request
+**Merging happens only in a sweep** ([ADR 0021](./adr/0021-only-a-sweep-merges.md)). When GitHub blocks a merge, the
+sweep retries once after 3 seconds. If GitHub still blocks the merge, the sweep reports `blocked` and the next one tries
+again. The engine never enables auto-merge. It targets only its own App's requests for cleanup. If a person or another
+App enables auto-merge, the engine's approval can be what lets GitHub merge. That approval survives a
+push, so where Renovate's automerge is on, also dismiss stale approvals on push. Otherwise a later push can merge
+without a verdict.
+
+**Up-to-date branches** cost a sweep per merge: each merge puts the other pull requests behind again. They also need one
+change on the Renovate side. When the sweep merges the base into a pull request
 that fell behind, the merge commit's author is the autopilot. Renovate treats a branch with another author's commit
 as modified and stops rebasing or updating it. To prevent that, add the autopilot's commit email to Renovate's
 [`gitIgnoredAuthors`](https://docs.renovatebot.com/configuration-options/#gitignoredauthors):
