@@ -508,7 +508,8 @@ What has to hold for the autopilot to merge:
 | Require a pull request, N approvals | Fine — the App's review counts, and the bot is the author.  |
 | Require status checks to pass       | Fine, and wanted ([ADR 0008](./adr/0008-checks-are-the-contract.md)). |
 | Require branches to be up to date   | Fine — a pull request left behind by an earlier merge gets the base merged in (`gh pr update-branch`) and merges on a later sweep once its checks pass (one cleared with `autopilot/reviewed-ok` needs the label again); a conflict leaves it for the bot to rebase. With Renovate, list the autopilot in `gitIgnoredAuthors` (below). |
-| Dismiss stale approvals on push     | Fine — the next sweep re-approves.                          |
+| Dismiss stale approvals on push     | Fine — the next sweep re-approves. Wanted where Renovate's own automerge is on (below). |
+| Require merge queue                 | Blocks every merge: `gh` refuses to queue a pull request with `--delete-branch`, and the sweep reports that. |
 | Require linear history              | Fine — the engine merges with `--squash`.                   |
 | Restrict who can push or merge      | The App must be an allowed or bypass actor.                 |
 | Require review from Code Owners     | Blocks every merge.                                         |
@@ -516,12 +517,19 @@ What has to hold for the autopilot to merge:
 
 The last two are worth spelling out. **Code owner review** cannot be satisfied by the autopilot at all: CODEOWNERS
 takes users and teams, not Apps (believed correct, verify before relying on it), so a merge verdict approves and
-then sits at `blocked (approved; likely requires a human review)`. Either exempt bot pull requests from the rule or
+then sits at `blocked (approved; needs a human review or a required check), next sweep tries again`. Either exempt bot pull requests from the rule or
 accept that this repository is a reporting tool. **Signed commits** leave merging intact — GitHub signs the squash
 commit — but a repair agent pushes ordinary commits to the bot's branch, which the rule rejects (believed correct,
 verify before relying on it).
 
-**Up-to-date branches** need one change on the Renovate side. When the sweep merges the base into a pull request
+**Merging happens only in a sweep** ([ADR 0021](./adr/0021-only-a-sweep-merges.md)). When GitHub blocks a merge, the
+sweep reports `blocked` and the next one tries again; it never leaves GitHub's auto-merge on. Auto-merge that a person or
+another App enabled stays on, and then the engine's approval can be what lets GitHub merge. That approval survives a
+push, so where Renovate's automerge is on, also dismiss stale approvals on push. Otherwise a later push can merge
+without a verdict.
+
+**Up-to-date branches** cost a sweep per merge: each merge puts the other pull requests behind again. They also need one
+change on the Renovate side. When the sweep merges the base into a pull request
 that fell behind, the merge commit's author is the autopilot. Renovate treats a branch with another author's commit
 as modified and stops rebasing or updating it. To prevent that, add the autopilot's commit email to Renovate's
 [`gitIgnoredAuthors`](https://docs.renovatebot.com/configuration-options/#gitignoredauthors):

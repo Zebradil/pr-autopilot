@@ -549,6 +549,7 @@ class TestSweepState(unittest.TestCase):
         args = mock.Mock(dry_run=dry_run, agent=agent)
         with mock.patch("pr_autopilot.fetch_pr", return_value=pr(**{"checks_failing": ("build",), **facts})), \
                 mock.patch("pr_autopilot.gh", side_effect=gh), \
+                mock.patch("pr_autopilot.time.sleep"), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.result = sweep_repo("o/r", [1], POLICY, args)[0]
         return calls
@@ -669,7 +670,8 @@ class TestHeadSources(unittest.TestCase):
                 return ref[repo]
             return json.dumps(payload) if args[:2] == ("pr", "view") else ""
 
-        with mock.patch("pr_autopilot.gh", side_effect=gh), contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch("pr_autopilot.gh", side_effect=gh), mock.patch("pr_autopilot.time.sleep"), \
+                contextlib.redirect_stderr(io.StringIO()):
             result = sweep_repo("o/r", [1], policy, mock.Mock(dry_run=False, agent="true"))[0]
         return result.verdict
 
@@ -717,6 +719,8 @@ class FakePullRequest:
         self.labelled_at, self.calls, self.api_down = None, [], False
         self.pushes = None  # what the activity API answers, when not the truth
         self.before_merge = lambda: None
+        self.blocked, self.queue, self.auto_merge = False, False, None  # who enabled auto-merge
+        self.identity, self.outcome = "autopilot[bot]", None
         self.__dict__.update(fields)
 
     def stamp(self, seconds) -> str:
@@ -734,9 +738,23 @@ class FakePullRequest:
         self.branch, self.pushed_at = sha, self.clock
         if visible:
             self.head, self.checks = sha, checks
+        self.settle()
+
+    def settle(self):
+        """GitHub's own part: auto-merge survives a push and fires as soon as nothing blocks."""
+        if self.auto_merge and not self.blocked and self.checks == "SUCCESS":
+            self.state = "MERGED"
+
+    def unblock(self):
+        self.blocked = False
+        self.settle()
 
     def gh(self, *args, check=True):
         self.calls.append(args)
+        if args[:2] == ("api", "graphql") and "viewer" in args[-1]:
+            if self.identity is None:
+                raise GhError("HTTP 502")
+            return json.dumps({"data": {"viewer": {"login": self.identity}}})
         if args[0] == "api" and ("/activity?" in args[1] or args[1] == "graphql"):
             if self.api_down:
                 raise GhError("HTTP 502")
@@ -757,18 +775,27 @@ class FakePullRequest:
                 "number": 1, "title": "t", "author": {"login": self.author}, "state": self.state,
                 "body": f"| Package | Update | Change |\n|---|---|---|\n| x | {self.update} | `1.0.0` -> `1.0.1` |",
                 "isDraft": self.draft, "labels": [{"name": l} for l in self.labels],
-                "mergeable": self.mergeable, "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup,
+                "mergeable": self.mergeable, "statusCheckRollup": rollup,
+                "mergeStateStatus": "BLOCKED" if self.blocked else "CLEAN",
+                "autoMergeRequest": self.auto_merge and {"enabledBy": {"login": self.auto_merge}},
                 "headRefName": "renovate/x", "headRefOid": self.head,
                 "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": "o"},
                 "comments": [{"url": "https://github.com/o/r/pull/1#issuecomment-42", "body": self.comment}]
                 if self.comment else [],
             })
-        if args[:2] == ("pr", "merge"):
+        if args[:2] == ("pr", "merge") and "--disable-auto" in args:
+            self.auto_merge = None
+        elif args[:2] == ("pr", "merge"):
             self.before_merge()
+            if self.queue:
+                return "X Cannot use `-d` or `--delete-branch` when merge queue enabled"
             pinned = args[args.index("--match-head-commit") + 1] if "--match-head-commit" in args else self.branch
             if pinned != self.branch:
                 return "Head branch was modified. Review and try the merge again."
-            self.state = "MERGED"
+            if self.blocked and "--auto" in args:
+                self.auto_merge = "app/autopilot"
+            elif not self.blocked:
+                self.state = "MERGED"
         elif args[:2] == ("pr", "edit"):
             for flag, label in zip(args, args[1:]):
                 if flag == "--add-label":
@@ -793,8 +820,11 @@ class FakePullRequest:
         args = mock.Mock(dry_run=dry_run, agent="agent" if agent else "")
         with mock.patch("pr_autopilot.gh", side_effect=self.gh), \
                 mock.patch("pr_autopilot.run_agent", side_effect=run_agent), \
+                mock.patch("pr_autopilot.time.sleep"), \
                 contextlib.redirect_stderr(io.StringIO()):
-            return sweep_repo("o/r", [1], policy, args)[0].verdict
+            result = sweep_repo("o/r", [1], policy, args)[0]
+        self.outcome = result.outcome
+        return result.verdict
 
 
 class TestSweepSequences(unittest.TestCase):
@@ -1200,14 +1230,6 @@ class TestReviewedCommit(unittest.TestCase):
         p.sweep()
         self.assertEqual(p.state, "OPEN")
 
-    def test_a_clearance_never_arms_auto_merge(self):
-        # Auto-merge outlives the sweep and would take a later push along.
-        p = self.reviewed()
-        p.sweep()
-        merges = [a for a in p.calls if a[:2] == ("pr", "merge")]
-        self.assertTrue(merges)
-        self.assertNotIn("--auto", merges[0])
-
     def test_a_pause_leaves_the_label_alone(self):
         for name, (toggle, policy) in TestSweepSequences.PAUSES.items():
             with self.subTest(pause=name):
@@ -1238,6 +1260,97 @@ class TestReviewedCommit(unittest.TestCase):
         p = FakePullRequest(checks="SUCCESS")
         p.sweep()
         self.assertFalse([a for a in p.calls if a[0] == "api"])
+
+
+class TestAutoMerge(unittest.TestCase):
+    """ADR 0021: only a sweep merges, and only the commit it judged."""
+
+    PAUSES = TestSweepSequences.PAUSES
+
+    def test_a_push_after_a_blocked_merge_waits_for_a_sweep(self):
+        for review in (False, True):
+            with self.subTest(cleared=review):
+                p = FakePullRequest(checks="SUCCESS", blocked=True)
+                if review:
+                    p.review()
+                self.assertEqual(p.sweep(), "merge")
+                self.assertIn("blocked", p.outcome)
+                self.assertIsNone(p.auto_merge)
+                p.update = "major"
+                p.push(NEW)
+                p.unblock()
+                self.assertEqual(p.state, "OPEN")
+                self.assertEqual(p.sweep(), "escalate")
+                self.assertEqual(p.state, "OPEN")
+
+    def test_the_next_sweep_merges_once_unblocked(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True)
+        p.sweep()
+        p.sweep()
+        self.assertEqual(p.state, "OPEN")
+        self.assertIn("blocked", p.outcome)
+        p.unblock()
+        self.assertEqual(p.sweep(), "merge")
+        self.assertEqual(p.state, "MERGED")
+
+    def test_an_approval_that_shows_late_still_merges_in_one_sweep(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True)
+        attempts = []
+
+        def before_merge():
+            attempts.append(1)
+            p.blocked = len(attempts) < 2
+        p.before_merge = before_merge
+        p.sweep()
+        self.assertEqual((p.state, p.outcome), ("MERGED", "merged"))
+
+    def test_someone_elses_auto_merge_stays(self):
+        for who in ("Zebradil", "autopilot", "app/renovate"):
+            for fields in (dict(update="major"), dict(), dict(draft=True)):
+                with self.subTest(who=who, **fields):
+                    p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge=who, **fields)
+                    p.sweep()
+                    self.assertEqual(p.auto_merge, who)
+
+    def test_our_own_leftover_is_switched_off_whatever_the_verdict(self):
+        for fields in (dict(update="major"), dict(), dict(checks="PENDING"), dict(checks="FAILURE")):
+            with self.subTest(**fields):
+                p = FakePullRequest(**{"checks": "SUCCESS", "blocked": True, "auto_merge": "app/autopilot", **fields})
+                p.sweep()
+                self.assertIsNone(p.auto_merge)
+        for name in ("draft", "hold", "disabled"):
+            with self.subTest(pause=name):
+                toggle, policy = self.PAUSES[name]
+                p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot")
+                toggle(p, True)
+                p.sweep(policy)
+                self.assertIsNone(p.auto_merge)
+
+    def test_an_ignored_pull_request_is_not_touched(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot", author="Zebradil")
+        self.assertEqual(p.sweep(), IGNORE)
+        self.assertEqual(p.auto_merge, "app/autopilot")
+
+    def test_auto_merge_stays_when_we_cannot_tell_who_we_are(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot", identity=None)
+        p.sweep()
+        self.assertEqual(p.auto_merge, "app/autopilot")
+
+    def test_a_person_named_like_the_app_leaves_its_auto_merge(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot", identity="Autopilot")
+        p.sweep()
+        self.assertEqual(p.auto_merge, "app/autopilot")
+
+    def test_a_dry_run_leaves_our_leftover(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot")
+        p.sweep(dry_run=True)
+        self.assertEqual(p.auto_merge, "app/autopilot")
+
+    def test_a_merge_queue_is_named_as_the_reason(self):
+        p = FakePullRequest(checks="SUCCESS", blocked=True, queue=True)
+        p.sweep()
+        self.assertIn("merge queue", p.outcome)
+        self.assertIsNone(p.auto_merge)
 
 
 class TestBotEntries(unittest.TestCase):
@@ -1277,13 +1390,14 @@ class TestBehindBase(unittest.TestCase):
         args = mock.Mock(dry_run=False, agent="")
         with mock.patch("pr_autopilot.fetch_pr", return_value=pr()), \
                 mock.patch("pr_autopilot.gh", side_effect=gh), \
+                mock.patch("pr_autopilot.time.sleep"), \
                 contextlib.redirect_stderr(io.StringIO()):
             return sweep_repo("o/r", [1], POLICY, args)[0].outcome, calls
 
     def test_behind_branch_is_updated(self):
         outcome, calls = self.merge()
         self.assertIn(("pr", "update-branch", "1", "--repo", "o/r"), calls)
-        self.assertEqual(outcome, "behind base; branch updated, merges once checks pass")
+        self.assertEqual(outcome, "behind base; branch updated, next sweep merges it if checks pass")
 
     def test_conflicting_update_is_reported(self):
         outcome, _ = self.merge(update_error="merge conflict between base and head")
