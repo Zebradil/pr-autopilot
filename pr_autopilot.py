@@ -33,7 +33,7 @@ STATE_MARKER = "pr-autopilot:state"
 UPGRADES_MARKER = "pr-autopilot:upgrades"
 # "login@branch" admits only that App's pull requests from that branch. The zebradil App opens the
 # flake.lock updates of Zebradil/nix-ci, and also release pull requests, which are not ours to touch.
-DEFAULT_BOTS = ("renovate", "dependabot", "zebradil@automation/flake-update")
+DEFAULT_BOTS = ("renovate", "dependabot", "zebradil-pult-dep", "zebradil@automation/flake-update")
 
 PR_FIELDS = (
     "number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,"

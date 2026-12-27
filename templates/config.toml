@@ -5,7 +5,7 @@
 # GitHub Apps allowed in every policy that does not name its own; a user account never passes. Self-hosted Renovate apps
 # have their own login, for example "acme-renovate". "login@branch" admits only that App's pull requests
 # from that branch, for an App that opens more than dependency updates.
-# Omitted, the list is renovate, dependabot and "zebradil@automation/flake-update".
+# Omitted, the list is renovate, dependabot, zebradil-pult-dep and "zebradil@automation/flake-update".
 bots = ["renovate", "dependabot"]
 
 # Logins Atlantis posts plan comments as, for every policy that does not name its own. Unset, a plan

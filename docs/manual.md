@@ -168,7 +168,8 @@ entry's `preset`, the in-repo file, the operator file's `default`. A repository 
 message. `default` applies to real runs too, so setting it is the operator's opt-in for every repository swept.
 
 A policy may set its own `bots = [...]`; otherwise the operator file's list applies, and without an operator file
-the default is `renovate`, `dependabot` and `zebradil@automation/flake-update`. Names compare on the bare login (see
+the default is `renovate`, `dependabot`, `zebradil-pult-dep` (the dependency bot of
+[pult](https://github.com/Zebradil/pult)) and `zebradil@automation/flake-update`. Names compare on the bare login (see
 **Facts**). `atlantis = [...]` works the same way, with no logins as the default (see **Gates**).
 
 An entry `login@branch` admits only pull requests that App opened from that branch, for an App that opens more than
