@@ -6,7 +6,8 @@ covered by `tests/`.
 ## Verdicts
 
 The engine emits exactly one verdict per pull request, ordered here from permissive to conservative. Agents may move
-a verdict down this list, never up; only a human, by changing labels, moves it up.
+a verdict down this list, never up; only a human, by changing labels, moves it up. A new commit on an escalated pull
+request gets a new verdict (see **Escalation**).
 
 | Verdict | Meaning | Action taken |
 |---|---|---|
@@ -14,10 +15,10 @@ a verdict down this list, never up; only a human, by changing labels, moves it u
 | `gate` | A gate must be satisfied first | Trigger the gate, re-evaluate next sweep |
 | `wait` | Checks pending, or mergeability unknown | Nothing; retry next sweep |
 | `repair` | Checks failed and policy allows an attempted fix | Dispatch the agent |
-| `escalate` | A human is needed | Comment with findings, label, stop |
+| `escalate` | A human is needed | Comment with findings, label, stop until the head changes |
 | `hold` | Hands off | Nothing, ever, until the label is removed |
 
-`ignore` covers pull requests that are not from an allowlisted bot. There is deliberately no verdict that closes a
+`ignore` covers pull requests that are not from an allowlisted bot, or not from the branch its entry names. There is deliberately no verdict that closes a
 pull request: a closed Renovate pull request comes back, and dropping an update is a human decision.
 
 ## Policy file
@@ -52,7 +53,7 @@ major       = "merge"
 [limits]
 max_merges  = 10                       # per sweep, per repository
 max_repairs = 3                        # agent dispatches per sweep
-attempt_cap = 2                        # repair attempts per PR, then escalate permanently
+attempt_cap = 2                        # repair attempts per PR, never reset; past it, a red PR escalates
 
 [repair]
 strategy = "bot-branch"                # bot-branch | side-pr
@@ -75,16 +76,38 @@ Labels are the human control surface and the only way to hand control back to th
 | Label | Set by | Meaning |
 |---|---|---|
 | `autopilot/hold` | human | Never touch this pull request |
-| `autopilot/escalated` | engine | Needs a human; the autopilot has stopped |
+| `autopilot/escalated` | engine | Needs a human; the autopilot has stopped until a new commit |
 | `autopilot/repairing` | engine | An agent holds a lease on this pull request |
 | `autopilot/gated` | engine | Waiting on a gate |
 | `autopilot/reviewed-ok` | human | Cleared; the next sweep may merge it |
 
+## Escalation
+
+An escalated pull request is left alone while its head commit stays the one that was escalated. Once the head changes,
+whoever pushed, the next sweep decides it again like any other, and it can merge, be repaired or escalate:
+
+- Any verdict on the new head except `hold` and `escalate` removes `autopilot/escalated`. A new escalation
+  keeps the label and edits the state comment, so nobody is notified twice for the same finding.
+- `attempt_cap` counts repair attempts over the life of the pull request. An update does not reset it: past the cap, an
+  updated pull request can still merge on green checks, but every `repair` verdict escalates, one from the policy table
+  included.
+- What the repair agent pushed is not an update. If the sweep could not read which commit that was, only a human lifts
+  that escalation; later ones are not affected.
+- The new head counts once the pull request and its branch report the same commit. Until then, and when the branch cannot
+  be read (a deleted or private fork), the pull request stays escalated.
+- A draft, `autopilot/hold` and `enabled = false` pause the pull request and leave the escalation as it is. When the
+  pause ends, an updated pull request is decided again and an unchanged one stays escalated.
+- An escalation by 1.5.0 or older has no recorded head. The next sweep decides it again once, except after a repair
+  attempt: then it waits for a human, and so does a label without a state comment.
+
+To hand a pull request back without a new commit, remove the label ([ADR 0018](./adr/0018-an-update-reopens-an-escalation.md)).
+
 ## State
 
-Per-pull-request state lives in a sticky comment carrying a hidden JSON marker — attempt count, escalation reason,
-and the timestamped lease that stops a second sweep from dispatching a second agent. There is no local state file:
-a sweep from a laptop and a sweep from CI must behave identically.
+Per-pull-request state lives in a sticky comment carrying a hidden JSON marker — attempt count, escalation reason, the
+commits that were escalated and left by the repair agent, and the timestamped lease that stops a second sweep from
+dispatching a second agent. There is no local state file: a sweep from a laptop and a sweep from CI must behave
+identically.
 
 ## Triggers
 
@@ -129,8 +152,15 @@ entry's `preset`, the in-repo file, the operator file's `default`. A repository 
 message. `default` applies to real runs too, so setting it is the operator's opt-in for every repository swept.
 
 A policy may set its own `bots = [...]`; otherwise the operator file's list applies, and without an operator file
-the default is `renovate` and `dependabot`. Names compare on the bare login (see **Facts**). `atlantis = [...]`
-works the same way, with no logins as the default (see **Gates**).
+the default is `renovate`, `dependabot` and `zebradil@automation/flake-update`. Names compare on the bare login (see
+**Facts**). `atlantis = [...]` works the same way, with no logins as the default (see **Gates**).
+
+An entry `login@branch` admits only pull requests that App opened from that branch, for an App that opens more than
+dependency updates. The default one is the weekly `flake.lock` update of
+[nix-ci](https://github.com/Zebradil/nix-ci); its App opens release pull requests too, and those stay untouched. The
+repository's `lockfile` verdict decides the update. To run nix-ci with an App of your own, list it the same way
+([ADR 0019](./adr/0019-a-bot-entry-may-name-its-branch.md)). An entry without a login, or with nothing after the `@`,
+fails the sweep.
 
 ## Facts
 

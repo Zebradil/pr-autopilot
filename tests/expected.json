@@ -17,6 +17,17 @@
     "verdict": "escalate",
     "reason": "policy: major"
   },
+  "docs-kit-110-release-please.json": {
+    "author": "app/zebradil",
+    "upgrades": [],
+    "checks": [
+      0,
+      0,
+      5
+    ],
+    "verdict": "ignore",
+    "reason": "author app/zebradil not an allowlisted bot for branch release-please--branches--main--components--docs-kit"
+  },
   "hugo-theme-zeta-83-dependabot-conflicting.json": {
     "author": "app/dependabot",
     "upgrades": [
@@ -280,6 +291,24 @@
     ],
     "verdict": "merge",
     "reason": "policy: pin"
+  },
+  "pult-22-flake-lock.json": {
+    "author": "app/zebradil",
+    "upgrades": [
+      [
+        "flake.lock",
+        "lockfile",
+        "",
+        ""
+      ]
+    ],
+    "checks": [
+      0,
+      0,
+      5
+    ],
+    "verdict": "merge",
+    "reason": "policy: lockfile"
   },
   "renovate-regex-manager-validator-action-36-dependabot-group.json": {
     "author": "app/dependabot",

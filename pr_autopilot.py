@@ -21,6 +21,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import tomllib
@@ -30,11 +31,14 @@ __version__ = "1.5.0"  # x-release-please-version
 POLICY_PATH = ".github/pr-autopilot.toml"
 STATE_MARKER = "pr-autopilot:state"
 UPGRADES_MARKER = "pr-autopilot:upgrades"
-DEFAULT_BOTS = ("renovate", "dependabot")
+# "login@branch" admits only that App's pull requests from that branch. The zebradil App opens the
+# flake.lock updates of Zebradil/nix-ci, and also release pull requests, which are not ours to touch.
+DEFAULT_BOTS = ("renovate", "dependabot", "zebradil@automation/flake-update")
 
 PR_FIELDS = (
     "number,title,author,body,labels,state,isDraft,mergeable,mergeStateStatus,"
-    "statusCheckRollup,headRefName,url,comments,files"
+    "statusCheckRollup,headRefName,headRefOid,headRepository,headRepositoryOwner,"
+    "url,comments,files"
 )
 
 FAILING_CONCLUSIONS = {
@@ -72,6 +76,26 @@ IGNORE = "ignore"
 def bot_name(login: str) -> str:
     """`gh` renders the same bot as "app/renovate" or "renovate[bot]" depending on the command."""
     return (login or "").removeprefix("app/").removesuffix("[bot]").lower()
+
+
+def allowlisted(author: str, head_ref: str, bots: tuple[str, ...]) -> bool:
+    """Whether `bots` admits a pull request by `author` from branch `head_ref`."""
+    is_app = author.startswith("app/") or author.endswith("[bot]")
+    for entry in bots:
+        login, at, branch = entry.partition("@")
+        # A person may share the App's login, so a branch entry admits the App only.
+        if bot_name(login) == bot_name(author) != "" and (not at or is_app and branch == head_ref != ""):
+            return True
+    return False
+
+
+def check_bots(entries) -> tuple[str, ...]:
+    """The `bots` list, after rejecting an entry that names no login or, after "@", no branch."""
+    for entry in entries:
+        login, at, branch = entry.partition("@")
+        if not bot_name(login) or at and not branch:
+            raise ValueError(f"bots: want \"login\" or \"login@branch\", got {entry!r}")
+    return tuple(entries)
 
 
 def rank(verdict: str) -> int:
@@ -126,6 +150,8 @@ class Facts:
     author: str
     url: str
     head_ref: str
+    head_repo: str  # "owner/name", a fork's own; "" when GitHub did not say
+    head_sha: str
     state: str
     is_draft: bool
     mergeable: str
@@ -140,10 +166,30 @@ class Facts:
     plan_check: bool = False
     # Summary line of the latest Atlantis plan; "" when that plan has none, None when no plan ran.
     plan: str | None = None
+    # The branch's own commit, read only for a pull request with a state comment.
+    branch_sha: str | None = None
 
     @property
     def attempts(self) -> int:
         return int(self.state_comment.get("attempts", 0))
+
+    @property
+    def head_confirmed(self) -> bool:
+        """The branch agrees. A pull request's head lags behind a push, so on its own it can be an old commit."""
+        return bool(self.head_sha) and self.head_sha == self.branch_sha
+
+    @property
+    def updated(self) -> bool:
+        """The head moved since the pull request was escalated; the repair agent's pushes do not count."""
+        if not self.head_confirmed:
+            return False
+        if "escalated_head" not in self.state_comment:
+            # Escalated by 1.5.0 or older. Without a repair attempt that was a plain policy verdict,
+            # safe to derive again; with one it may be the agent's, which only a human lifts.
+            return bool(self.state_comment) and not self.attempts
+        # None is a commit we could not learn, which may be this one.
+        known = (self.state_comment["escalated_head"], self.state_comment.get("agent_head", ""))
+        return None not in known and self.head_sha not in known
 
 
 def check_lists(rollup) -> tuple[list[str], list[str]]:
@@ -389,6 +435,8 @@ def facts_from_json(repo: str, pr: dict, atlantis: tuple[str, ...] = ()) -> Fact
     failing, pending = check_lists(pr.get("statusCheckRollup"))
     manager = dependabot_manager(pr.get("headRefName", ""))
     upgrades = parse_upgrades(pr.get("body", ""), tuple(f["path"] for f in pr.get("files") or []))
+    owner = (pr.get("headRepositoryOwner") or {}).get("login")
+    name = (pr.get("headRepository") or {}).get("name")
     return Facts(
         repo=repo,
         number=pr["number"],
@@ -396,6 +444,8 @@ def facts_from_json(repo: str, pr: dict, atlantis: tuple[str, ...] = ()) -> Fact
         author=(pr.get("author") or {}).get("login", ""),
         url=pr.get("url", ""),
         head_ref=pr.get("headRefName", ""),
+        head_repo=f"{owner}/{name}" if owner and name else "",
+        head_sha=pr.get("headRefOid") or "",
         state=pr.get("state", ""),
         is_draft=bool(pr.get("isDraft")),
         mergeable=pr.get("mergeable", ""),
@@ -457,7 +507,7 @@ class Policy:
         limits = d.get("limits") or {}
         return Policy(
             enabled=d.get("enabled", True),
-            bots=tuple(d.get("bots") or defaults.bots),
+            bots=check_bots(d.get("bots") or defaults.bots),
             atlantis=tuple(d.get("atlantis") or defaults.atlantis),
             table=table,
             managers=managers,
@@ -498,19 +548,27 @@ def decide(
     facts: Facts, policy: Policy, now: datetime | None = None
 ) -> tuple[str, str]:
     """Return (verdict, reason). Pure: no IO, no clock beyond what is passed in."""
-    now = now or datetime.now(timezone.utc)
+    verdict, reason = look_up(facts, policy, now or datetime.now(timezone.utc))
+    # Here, so that no path to a repair escapes it. Attempts are never reset: an update cannot buy more.
+    if verdict == "repair" and facts.attempts >= policy.attempt_cap:
+        return "escalate", f"{facts.attempts} repair attempts, cap reached"
+    return verdict, reason
+
+
+def look_up(facts: Facts, policy: Policy, now: datetime) -> tuple[str, str]:
+    """The verdict before the repair cap."""
 
     if facts.state != "OPEN":
         return IGNORE, f"state {facts.state.lower()}"
-    if bot_name(facts.author) not in {bot_name(b) for b in policy.bots}:
-        return IGNORE, f"author {facts.author} not an allowlisted bot"
+    if not allowlisted(facts.author, facts.head_ref, policy.bots):
+        return IGNORE, f"author {facts.author} not an allowlisted bot for branch {facts.head_ref}"
     if not policy.enabled:
         return "hold", "autopilot disabled for this repository"
     if Label.HOLD in facts.labels:
         return "hold", f"{Label.HOLD} label"
     if facts.is_draft:
         return "wait", "draft"
-    if Label.ESCALATED in facts.labels:
+    if Label.ESCALATED in facts.labels and not facts.updated:
         return "escalate", "already escalated, waiting for a human"
     if leased(facts, policy, now):
         return "wait", "another sweep holds the repair lease"
@@ -522,7 +580,7 @@ def decide(
         policy_verdict = worst(*(policy.for_class(u.update_class, u.manager) for u in upgrades))
         why = "policy: " + ", ".join(sorted({policy.rule(u) for u in upgrades}))
 
-    if facts.attempts >= policy.attempt_cap:
+    if facts.attempts >= policy.attempt_cap and not facts.updated:
         return worst(
             policy_verdict, "escalate"
         ), f"{facts.attempts} repair attempts, cap reached"
@@ -658,7 +716,7 @@ class Operator:
                 f"default: unknown preset {default!r}; known: {sorted(presets)}"
             )
         return Operator(
-            bots=tuple(d.get("bots") or DEFAULT_BOTS),
+            bots=check_bots(d.get("bots") or DEFAULT_BOTS),
             atlantis=tuple(d.get("atlantis") or ()),
             presets=presets,
             repos=repos,
@@ -732,7 +790,24 @@ def fetch_pr(repo: str, number: int, atlantis: tuple[str, ...] = ()) -> Facts:
         time.sleep(3)
         pr = gh_json("pr", "view", str(number), "--repo", repo, "--json", PR_FIELDS)
     add_plan_description(repo, number, pr)
-    return facts_from_json(repo, pr, atlantis)
+    facts = facts_from_json(repo, pr, atlantis)
+    if facts.state_comment:
+        facts = dataclasses.replace(facts, branch_sha=branch_head(facts))
+        forget_unread_push(facts)
+    return facts
+
+
+def forget_unread_push(facts: Facts) -> None:
+    """Drop the marker of an agent push we could not read, once it can no longer be mistaken for an update.
+
+    It binds as long as the escalation stands. Without the label, either a human lifted the escalation
+    (a repair clears `escalated_head`, so one is recorded only if the repair's own escalation followed),
+    or the repair was a fix, and the branch as read now already includes its push.
+    """
+    state = facts.state_comment
+    if state.get("agent_head", "") is None and Label.ESCALATED not in facts.labels:
+        if state.get("escalated_head") or facts.head_confirmed:
+            del state["agent_head"]
 
 
 def add_plan_description(repo: str, number: int, pr: dict) -> None:
@@ -764,13 +839,12 @@ def list_bot_prs(repo: str, policy: Policy) -> list[int]:
         "--limit",
         "100",
         "--json",
-        "number,author",
+        "number,author,headRefName",
     )
-    allowed = {bot_name(b) for b in policy.bots}
     return [
         p["number"]
         for p in prs
-        if bot_name((p.get("author") or {}).get("login", "")) in allowed
+        if allowlisted((p.get("author") or {}).get("login", ""), p.get("headRefName", ""), policy.bots)
     ]
 
 
@@ -834,9 +908,12 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
     return False, f"not merged: {out or after['mergeStateStatus']}"
 
 
-def sync_labels(facts: Facts, verdict: str, dry_run: bool) -> None:
+def sync_labels(facts: Facts, verdict: str, reopened: bool, dry_run: bool) -> None:
+    """Make the engine's labels match the verdict. Only an update takes back an escalation (ADR 0018)."""
     wanted = VERDICT_LABEL.get(verdict)
-    ours = {Label.ESCALATED, Label.REPAIRING, Label.GATED}
+    ours = {Label.REPAIRING, Label.GATED}
+    if reopened and verdict not in ("hold", IGNORE):
+        ours.add(Label.ESCALATED)
     add = {wanted} - facts.labels if wanted else set()
     remove = (facts.labels & ours) - ({wanted} if wanted else set())
     if not add and not remove or dry_run:
@@ -907,6 +984,8 @@ def dispatch_repair(
         dry_run,
         attempts=facts.attempts + 1,
         lease_until=lease,
+        escalated_head=None,
+        agent_head=None,
         note=f"Repairing: {reason}",
     )
     prompt = render_prompt(facts, reason, policy)
@@ -921,10 +1000,22 @@ def dispatch_repair(
         }
     else:
         result = parse_agent_result(stdout)
-    write_state(facts, dry_run, lease_until=None, note=result["summary"])
+    write_state(facts, dry_run, lease_until=None, agent_head=branch_head(facts), note=result["summary"])
     if result["outcome"] == "fixed":
         return "wait", f"agent fixed: {result['summary']}"
     return worst("escalate", result.get("verdict_floor", "escalate")), result["summary"]
+
+
+def branch_head(facts: Facts) -> str | None:
+    """The branch's current commit in the repository it lives in; None when that cannot be read."""
+    if not facts.head_repo:
+        return None
+    ref = urllib.parse.quote(facts.head_ref)
+    try:
+        sha = gh("api", f"repos/{facts.head_repo}/git/ref/heads/{ref}", "--jq", ".object.sha")
+    except GhError:
+        return None
+    return sha if HEX.match(sha) else None
 
 
 AGENT_HEARTBEAT = 30  # seconds between "still running" lines
@@ -1011,6 +1102,7 @@ def escalate(facts: Facts, reason: str, dry_run: bool) -> None:
     write_state(
         facts,
         dry_run,
+        escalated_head=facts.head_sha or None,
         note=f"Needs a human: {reason}\n\n"
         f"Remove `{Label.ESCALATED}` and add `{Label.REVIEWED_OK}` to let the autopilot merge it.",
     )
@@ -1036,6 +1128,8 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
         facts = fetch_pr(repo, number, policy.atlantis)
         verdict, reason = decide(facts, policy)
         outcome = "no action"
+        # A draft is not judged yet, so its escalation stands until it is.
+        reopened = Label.ESCALATED in facts.labels and facts.updated and not facts.is_draft
 
         if verdict == "merge":
             if merged >= policy.max_merges:
@@ -1055,14 +1149,17 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
                 )
 
         # After the branches above: a repair that could not run or did not fix it escalates too.
-        if verdict == "escalate" and Label.ESCALATED not in facts.labels:
+        if verdict == "escalate" and (reopened or Label.ESCALATED not in facts.labels):
             if outcome == "no action":
                 escalate(facts, reason, args.dry_run)
                 outcome = "would escalate" if args.dry_run else "escalated"
             else:
                 escalate(facts, f"{outcome}\n\n{reason}", args.dry_run)
+        elif reopened and facts.updated and verdict in ("merge", "wait", "gate"):
+            # Not after a repair, which leaves its own note and clears `updated`.
+            write_state(facts, args.dry_run, note="Updated since the escalation; the autopilot took it up again.")
 
-        sync_labels(facts, verdict, args.dry_run)
+        sync_labels(facts, verdict, reopened, args.dry_run)
         progress(
             f"  [{i}/{len(numbers)}] #{number} "
             f"{paint(verdict, VERDICT_COLOURS.get(verdict, '0'), sys.stderr)} -> {outcome}"

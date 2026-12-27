@@ -81,7 +81,7 @@ _Avoid_: analysis, assessment, AI review (all reviews here are agent reviews)
 
 **Escalation**:
 Handing a PR to a human: a comment stating what the autopilot found and what it needs, plus a label. The autopilot
-takes no further action on that PR until a human changes the labels.
+takes no further action on that PR until a human changes the labels or the PR gets a new commit.
 _Avoid_: alert, ticket, handoff
 
 **Lease**:
