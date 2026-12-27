@@ -1,5 +1,9 @@
 name: test
-on: [push, pull_request]
+on:
+  # Not for other branches: `action` is skipped on a push, and a skipped check counts as passed.
+  push:
+    branches: [main]
+  pull_request:
 jobs:
   test:
     runs-on: ubuntu-latest

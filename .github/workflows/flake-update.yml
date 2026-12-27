@@ -56,7 +56,7 @@ jobs:
           token: ${{ steps.sts.outputs.token || github.token }}
           has-app-token: ${{ steps.sts.outputs.token != '' }}
           branch-name: automation/flake-update
-          # Off: no branch rule requires status checks here, so auto-merge would merge unverified.
+          # Off: pr-autopilot decides, and the tests here say nothing about flake.lock.
           auto-merge: false
           diff-targets: |
             packages.x86_64-linux.default
