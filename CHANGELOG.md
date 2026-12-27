@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.6.0](https://github.com/Zebradil/pr-autopilot/compare/v1.5.0...v1.6.0) (2026-12-27)
+
+
+### Features
+
+* merge flake.lock updates and re-decide updated escalations ([#49](https://github.com/Zebradil/pr-autopilot/issues/49)) ([c908816](https://github.com/Zebradil/pr-autopilot/commit/c908816cb007ee607623b2655d9797ea0e6155a3))
+
+
+### Bug Fixes
+
+* let a human clearance pass the repair cap ([#51](https://github.com/Zebradil/pr-autopilot/issues/51)) ([0f7eb7d](https://github.com/Zebradil/pr-autopilot/commit/0f7eb7d287c38e14c530f2b09354ac147f813cd1))
+* **onboard:** ask for the labels with the proposal ([#30](https://github.com/Zebradil/pr-autopilot/issues/30)) ([ff77f33](https://github.com/Zebradil/pr-autopilot/commit/ff77f33a57084c42b603464e8b639867e0ea7106))
+
 ## [1.5.0](https://github.com/Zebradil/pr-autopilot/compare/v1.4.0...v1.5.0) (2026-11-03)
 
 
