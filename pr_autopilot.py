@@ -80,11 +80,12 @@ def bot_name(login: str) -> str:
 
 def allowlisted(author: str, head_ref: str, bots: tuple[str, ...]) -> bool:
     """Whether `bots` admits a pull request by `author` from branch `head_ref`."""
-    is_app = author.startswith("app/") or author.endswith("[bot]")
+    # A person may have an App's name as their login.
+    if not (author.startswith("app/") or author.endswith("[bot]")):
+        return False
     for entry in bots:
         login, at, branch = entry.partition("@")
-        # A person may share the App's login, so a branch entry admits the App only.
-        if bot_name(login) == bot_name(author) != "" and (not at or is_app and branch == head_ref != ""):
+        if bot_name(login) == bot_name(author) != "" and (not at or branch == head_ref != ""):
             return True
     return False
 

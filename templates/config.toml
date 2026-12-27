@@ -2,7 +2,7 @@
 # Governs repositories that do not (yet) carry .github/pr-autopilot.toml, and lists the fleet
 # a scheduled `pr-autopilot sweep --fleet` covers. Membership is explicit on purpose (ADR 0010).
 
-# Bot logins allowed in every policy that does not name its own. Self-hosted Renovate apps
+# GitHub Apps allowed in every policy that does not name its own; a user account never passes. Self-hosted Renovate apps
 # have their own login, for example "acme-renovate". "login@branch" admits only that App's pull requests
 # from that branch, for an App that opens more than dependency updates.
 # Omitted, the list is renovate, dependabot and "zebradil@automation/flake-update".

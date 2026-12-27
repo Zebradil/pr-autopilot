@@ -196,8 +196,9 @@ Update class comes from the bot, not from prose, in this order:
 A pull request with **no checks at all** escalates rather than merging: an empty check list is not a green one. Set
 `allow_without_checks = true` for repositories that have no CI and want updates merged anyway.
 
-Bot identity is compared on the bare name, because `gh` spells the same bot `app/renovate`, `renovate[bot]` or
-`renovate` depending on which command produced the payload.
+Bot identity is compared on the bare name, because `gh` spells the same bot `app/renovate` or `renovate[bot]`
+depending on which command produced the payload. The author has to be a GitHub App: a plain `renovate` is a person's
+login, and a pull request from one is never touched, also when `bots` lists that login.
 
 ## Gates
 

@@ -171,6 +171,10 @@ class TestDecide(unittest.TestCase):
     def test_human_pr_is_ignored(self):
         self.assertEqual(self.verdict(pr(author="Zebradil")), IGNORE)
 
+    def test_a_person_with_the_name_of_an_app_is_ignored(self):
+        self.assertEqual(self.verdict(pr(author="app/renovate")), "merge")
+        self.assertEqual(self.verdict(pr(author="renovate")), IGNORE)
+
     def test_branch_entry_admits_only_the_app_and_only_that_branch(self):
         flake = dict(author="app/zebradil", head_ref="automation/flake-update",
                      upgrades=(Upgrade("flake.lock", "lockfile"),))
