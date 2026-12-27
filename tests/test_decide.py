@@ -171,6 +171,15 @@ class TestDecide(unittest.TestCase):
     def test_human_pr_is_ignored(self):
         self.assertEqual(self.verdict(pr(author="Zebradil")), IGNORE)
 
+    def test_pult_is_a_default_bot(self):
+        facts = pr(author="app/zebradil-pult-dep", head_ref="pult/group/actions/non-major")
+        self.assertEqual(self.verdict(facts), "merge")
+        self.assertEqual(self.verdict(dataclasses.replace(facts, author="zebradil-pult-dep")), IGNORE)
+
+    def test_a_person_with_the_name_of_an_app_is_ignored(self):
+        self.assertEqual(self.verdict(pr(author="app/renovate")), "merge")
+        self.assertEqual(self.verdict(pr(author="renovate")), IGNORE)
+
     def test_branch_entry_admits_only_the_app_and_only_that_branch(self):
         flake = dict(author="app/zebradil", head_ref="automation/flake-update",
                      upgrades=(Upgrade("flake.lock", "lockfile"),))

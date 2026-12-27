@@ -28,6 +28,60 @@
     "verdict": "ignore",
     "reason": "author app/zebradil not an allowlisted bot for branch release-please--branches--main--components--docs-kit"
   },
+  "github-actions-playground-23-pult-major-group.json": {
+    "author": "app/zebradil-pult-dep",
+    "upgrades": [
+      [
+        "actions/checkout",
+        "major",
+        "v1",
+        "v6.0.0"
+      ],
+      [
+        "actions/checkout",
+        "major",
+        "v4",
+        "v6.0.0"
+      ],
+      [
+        "actions/download-artifact",
+        "major",
+        "v3",
+        "v6.0.0"
+      ],
+      [
+        "actions/setup-go",
+        "major",
+        "v5",
+        "v6.1.0"
+      ],
+      [
+        "actions/setup-python",
+        "major",
+        "v5.6.0",
+        "v6.0.0"
+      ],
+      [
+        "actions/upload-artifact",
+        "major",
+        "v3",
+        "v5.0.0"
+      ],
+      [
+        "goreleaser/goreleaser-action",
+        "major",
+        "v5",
+        "v6.4.0"
+      ]
+    ],
+    "checks": [
+      1,
+      0,
+      6
+    ],
+    "verdict": "ignore",
+    "reason": "state closed"
+  },
   "hugo-theme-zeta-83-dependabot-conflicting.json": {
     "author": "app/dependabot",
     "upgrades": [

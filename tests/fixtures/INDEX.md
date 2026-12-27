@@ -27,6 +27,7 @@ gh pr view <number> --repo <owner/repo> \
 | `tree-sitter-test_highlights-1-onboarding.json` | Zebradil/tree-sitter-test_highlights | #1 | Renovate onboarding PR — no dependency table, `<!--renovate-config-hash:...-->` marker instead of `renovate-debug` |
 | `pr-autopilot-8-pin-digest.json` | Zebradil/pr-autopilot | #8 | Digest pin — `Update` cell is `pinDigest`, `Change` has no current version (` → `fbc6f39``) |
 | `pult-22-flake-lock.json` | Zebradil/pult | #22 | `nix flake update` by the zebradil App from `automation/flake-update` — no update table, the diff is `flake.lock` alone |
+| `github-actions-playground-23-pult-major-group.json` | Zebradil/github-actions-playground | #23 | **pult** grouped major — the upgrades come from the `pr-autopilot:upgrades` marker, one package twice with different old versions; captured closed |
 | `docs-kit-110-release-please.json` | Zebradil/docs-kit | #110 | release-please PR by the **same App** from another branch — must be ignored |
 
 ## Shapes a parser must handle
