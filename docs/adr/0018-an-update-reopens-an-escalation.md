@@ -23,4 +23,8 @@ Repair attempts are never reset. Resetting them on an update would let a bot tha
 end. Past the cap an updated pull request can merge on green checks but is not repaired again, whether the repair
 would come from a red check, a conflict or a policy entry that says `repair`.
 
+On an unchanged commit the cap means the autopilot no longer trusts its own repairs. A human who removes the escalation
+and adds `autopilot/reviewed-ok` settles that, so a green pull request then merges past the cap. The label vouches for
+the commit, not for another attempt: one that needs repair escalates again.
+
 Commit dates were rejected as the signal: a commit made before the escalation and pushed after it would be missed.

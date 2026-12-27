@@ -90,7 +90,7 @@ whoever pushed, the next sweep decides it again like any other, and it can merge
   keeps the label and edits the state comment, so nobody is notified twice for the same finding.
 - `attempt_cap` counts repair attempts over the life of the pull request. An update does not reset it: past the cap, an
   updated pull request can still merge on green checks, but every `repair` verdict escalates, one from the policy table
-  included.
+  included. The same holds for a pull request a human cleared with `autopilot/reviewed-ok`.
 - What the repair agent pushed is not an update. If the sweep could not read which commit that was, only a human lifts
   that escalation; later ones are not affected.
 - The new head counts once the pull request and its branch report the same commit. Until then, and when the branch cannot
@@ -100,7 +100,9 @@ whoever pushed, the next sweep decides it again like any other, and it can merge
 - An escalation by 1.5.0 or older has no recorded head. The next sweep decides it again once, except after a repair
   attempt: then it waits for a human, and so does a label without a state comment.
 
-To hand a pull request back without a new commit, remove the label ([ADR 0018](./adr/0018-an-update-reopens-an-escalation.md)).
+To hand a pull request back without a new commit, remove the label. At the cap, or when policy escalates the update, add
+`autopilot/reviewed-ok` as well, once the checks are green and there are no conflicts
+([ADR 0018](./adr/0018-an-update-reopens-an-escalation.md)).
 
 ## State
 

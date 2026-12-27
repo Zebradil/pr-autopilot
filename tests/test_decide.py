@@ -712,6 +712,7 @@ class FakePullRequest:
         self.head = self.branch = OLD
         self.author, self.state, self.draft = "app/renovate", "OPEN", False
         self.labels, self.comment, self.checks = set(), None, "FAILURE"
+        self.update, self.mergeable, self.plan = "patch", "MERGEABLE", False
         self.__dict__.update(fields)
 
     def push(self, sha, visible=True, checks="SUCCESS"):
@@ -723,11 +724,15 @@ class FakePullRequest:
     def gh(self, *args, check=True):
         if args[:2] == ("pr", "view"):
             rollup = [{"name": "ci", "status": "COMPLETED", "conclusion": self.checks}] if self.checks else []
+            if self.checks == "PENDING":
+                rollup = [{"name": "ci", "status": "QUEUED"}]
+            if self.plan:
+                rollup.append({"__typename": "StatusContext", "context": PLAN_CHECK, "state": "SUCCESS"})
             return json.dumps({
                 "number": 1, "title": "t", "author": {"login": self.author}, "state": self.state,
-                "body": "| Package | Update | Change |\n|---|---|---|\n| x | patch | `1.0.0` -> `1.0.1` |",
+                "body": f"| Package | Update | Change |\n|---|---|---|\n| x | {self.update} | `1.0.0` -> `1.0.1` |",
                 "isDraft": self.draft, "labels": [{"name": l} for l in self.labels],
-                "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup,
+                "mergeable": self.mergeable, "mergeStateStatus": "CLEAN", "statusCheckRollup": rollup,
                 "headRefName": "renovate/x", "headRefOid": self.head,
                 "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": "o"},
                 "comments": [{"url": "https://github.com/o/r/pull/1#issuecomment-42", "body": self.comment}]
@@ -946,6 +951,100 @@ class TestStaleAgentCommit(unittest.TestCase):
         self.assertEqual(p.sweep(), "escalate")
         p.push(NEWER)
         self.assertEqual(p.sweep(), "merge")
+
+
+class TestHumanClearance(unittest.TestCase):
+    """What a human gets for doing what the escalation comment says."""
+
+    ONCE = dataclasses.replace(POLICY, attempt_cap=1)
+
+    @staticmethod
+    def clear(p):
+        p.labels.discard(Label.ESCALATED)
+        p.labels.add(Label.REVIEWED_OK)
+
+    def capped(self, **fields):
+        """Escalated at the cap on a green commit: the last repair reported a fix, but it cannot vouch for it."""
+        p = FakePullRequest()
+
+        def agent():
+            p.push(AGENT)
+            return "fixed"
+        self.assertEqual(p.sweep(self.ONCE, agent), "wait")
+        self.assertEqual(p.sweep(self.ONCE), "escalate")
+        self.assertIn("cap reached", p.comment)
+        p.__dict__.update(fields)
+        return p
+
+    def resweep(self, p, policy=None):
+        """One more sweep with an agent at hand, which must not run."""
+        return p.sweep(policy or self.ONCE, lambda: self.fail("repaired past the cap"))
+
+    def test_clearance_merges_a_green_pull_request_at_the_cap(self):
+        p = self.capped()
+        self.clear(p)
+        self.assertEqual(self.resweep(p), "merge")
+        self.assertEqual(p.state, "MERGED")
+
+    def test_it_takes_both_labels(self):
+        p = self.capped()
+        p.labels.add(Label.REVIEWED_OK)
+        self.assertEqual(self.resweep(p), "escalate")
+        p.labels = set()
+        self.assertEqual(self.resweep(p), "escalate")
+
+    def test_clearance_at_the_cap_buys_no_repair(self):
+        for fields in (dict(checks="FAILURE"), dict(mergeable="CONFLICTING")):
+            with self.subTest(**fields):
+                p = self.capped(**fields)
+                self.clear(p)
+                self.assertEqual(self.resweep(p), "escalate")
+                self.assertIn(Label.ESCALATED, p.labels)
+
+    def test_clearance_at_the_cap_waits_for_checks(self):
+        for fields, settled in ((dict(checks="PENDING"), dict(checks="SUCCESS")),
+                                (dict(mergeable="UNKNOWN"), dict(mergeable="MERGEABLE"))):
+            with self.subTest(**fields), mock.patch("pr_autopilot.time.sleep"):
+                p = self.capped(**fields)
+                self.clear(p)
+                self.assertEqual(self.resweep(p), "wait")
+                p.__dict__.update(settled)
+                self.assertEqual(self.resweep(p), "merge")
+
+    def test_other_guards_still_apply_at_the_cap(self):
+        for fields, policy, verdict in (
+                (dict(draft=True), None, "wait"),
+                (dict(checks=""), None, "escalate"),
+                (dict(author="Zebradil"), None, IGNORE),
+                (dict(), dataclasses.replace(self.ONCE, enabled=False), "hold")):
+            with self.subTest(fields=fields, verdict=verdict):
+                p = self.capped(**fields)
+                self.clear(p)
+                self.assertEqual(self.resweep(p, policy), verdict)
+        p = self.capped()
+        self.clear(p)
+        p.labels.add(Label.HOLD)
+        self.assertEqual(self.resweep(p), "hold")
+
+    def test_the_escalation_comment_tells_the_truth(self):
+        def gave_up():
+            return "gave-up"
+        for cause, agent in (
+                (dict(update="major", checks="SUCCESS"), None),
+                (dict(update="major", checks="PENDING"), None),
+                (dict(checks="FAILURE"), None),
+                (dict(checks="FAILURE"), gave_up),
+                (dict(mergeable="CONFLICTING", checks="SUCCESS"), None),
+                (dict(checks=""), None),
+                (dict(plan=True, checks="SUCCESS"), None)):
+            with self.subTest(cause=cause, agent=bool(agent)):
+                p = FakePullRequest(**cause)
+                self.assertEqual(p.sweep(agent=agent), "escalate")
+                self.assertIn("Once its checks are green and it has no conflicts, remove "
+                              f"`{Label.ESCALATED}` and add `{Label.REVIEWED_OK}`", p.comment)
+                p.checks, p.mergeable = "SUCCESS", "MERGEABLE"
+                self.clear(p)
+                self.assertEqual(p.sweep(), "merge")
 
 
 class TestBotEntries(unittest.TestCase):

@@ -580,7 +580,12 @@ def look_up(facts: Facts, policy: Policy, now: datetime) -> tuple[str, str]:
         policy_verdict = worst(*(policy.for_class(u.update_class, u.manager) for u in upgrades))
         why = "policy: " + ", ".join(sorted({policy.rule(u) for u in upgrades}))
 
-    if facts.attempts >= policy.attempt_cap and not facts.updated:
+    # A human's clearance answers the doubt the cap raises; `decide` still refuses another repair.
+    if (
+        facts.attempts >= policy.attempt_cap
+        and not facts.updated
+        and Label.REVIEWED_OK not in facts.labels
+    ):
         return worst(
             policy_verdict, "escalate"
         ), f"{facts.attempts} repair attempts, cap reached"
@@ -1104,7 +1109,8 @@ def escalate(facts: Facts, reason: str, dry_run: bool) -> None:
         dry_run,
         escalated_head=facts.head_sha or None,
         note=f"Needs a human: {reason}\n\n"
-        f"Remove `{Label.ESCALATED}` and add `{Label.REVIEWED_OK}` to let the autopilot merge it.",
+        f"Once its checks are green and it has no conflicts, remove `{Label.ESCALATED}` and add "
+        f"`{Label.REVIEWED_OK}` to let the autopilot merge it.",
     )
 
 
