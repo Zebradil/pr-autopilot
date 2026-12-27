@@ -79,7 +79,7 @@ Labels are the human control surface and the only way to hand control back to th
 | `autopilot/escalated` | engine | Needs a human; the autopilot has stopped until a new commit |
 | `autopilot/repairing` | engine | An agent holds a lease on this pull request |
 | `autopilot/gated` | engine | Waiting on a gate |
-| `autopilot/reviewed-ok` | human | Cleared; the next sweep may merge it |
+| `autopilot/reviewed-ok` | human | The current commit is cleared; the next sweep may merge it |
 
 ## Escalation
 
@@ -103,6 +103,18 @@ whoever pushed, the next sweep decides it again like any other, and it can merge
 To hand a pull request back without a new commit, remove the label. At the cap, or when policy escalates the update, add
 `autopilot/reviewed-ok` as well, once the checks are green and there are no conflicts
 ([ADR 0018](./adr/0018-an-update-reopens-an-escalation.md)).
+
+## Clearance
+
+`autopilot/reviewed-ok` clears the commit it was added on. It replaces the policy verdict with `merge` and lets the pull
+request past the repair cap and a non-empty plan, but not past failing checks, conflicts or missing checks.
+
+A push after the label ends the clearance, whoever pushed. The next sweep decides the pull request as if the label were
+absent, removes it and says so in the state comment. Add the label again to clear the new commit. That includes the
+commit the autopilot makes when it updates a branch that fell behind its base.
+
+When the sweep cannot tell whether the label or the push came first, the label stays but does not count
+([ADR 0020](./adr/0020-a-clearance-covers-one-commit.md)).
 
 ## State
 
@@ -243,7 +255,7 @@ Repository permissions, both for a GitHub App and for a fine-grained personal ac
 | Permission      | Access         | Why                                                                          |
 | --------------- | -------------- | ---------------------------------------------------------------------------- |
 | Metadata        | Read           | Mandatory; GitHub selects it automatically.                                    |
-| Contents        | Read and write | Reads `.github/pr-autopilot.toml`; merges, and deletes the merged branch.      |
+| Contents        | Read and write | Reads `.github/pr-autopilot.toml` and push times; merges, and deletes the merged branch. |
 | Pull requests   | Read and write | Reads bot pull requests, approves, merges, labels, writes the state comment.   |
 | Actions         | Read           | `gh` reads each check run's workflow name (`checkSuite.workflowRun`).          |
 | Checks          | Read           | The check-run half of the check rollup a verdict is computed from.             |
@@ -495,7 +507,7 @@ What has to hold for the autopilot to merge:
 | ----------------------------------- | ---------------------------------------------------------- |
 | Require a pull request, N approvals | Fine — the App's review counts, and the bot is the author.  |
 | Require status checks to pass       | Fine, and wanted ([ADR 0008](./adr/0008-checks-are-the-contract.md)). |
-| Require branches to be up to date   | Fine — a pull request left behind by an earlier merge gets the base merged in (`gh pr update-branch`) and merges on a later sweep once its checks pass; a conflict leaves it for the bot to rebase. With Renovate, list the autopilot in `gitIgnoredAuthors` (below). |
+| Require branches to be up to date   | Fine — a pull request left behind by an earlier merge gets the base merged in (`gh pr update-branch`) and merges on a later sweep once its checks pass (one cleared with `autopilot/reviewed-ok` needs the label again); a conflict leaves it for the bot to rebase. With Renovate, list the autopilot in `gitIgnoredAuthors` (below). |
 | Dismiss stale approvals on push     | Fine — the next sweep re-approves.                          |
 | Require linear history              | Fine — the engine merges with `--squash`.                   |
 | Restrict who can push or merge      | The App must be an allowed or bypass actor.                 |

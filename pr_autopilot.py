@@ -119,7 +119,7 @@ LABEL_COLOURS = {
     Label.ESCALATED: ("d93f0b", "pr-autopilot: needs a human"),
     Label.REPAIRING: ("fbca04", "pr-autopilot: an agent is fixing this"),
     Label.GATED: ("c5def5", "pr-autopilot: waiting on a gate"),
-    Label.REVIEWED_OK: ("0e8a16", "pr-autopilot: cleared by a human, may merge"),
+    Label.REVIEWED_OK: ("0e8a16", "pr-autopilot: this commit is cleared by a human, may merge"),
 }
 
 VERDICT_LABEL = {
@@ -166,8 +166,10 @@ class Facts:
     plan_check: bool = False
     # Summary line of the latest Atlantis plan; "" when that plan has none, None when no plan ran.
     plan: str | None = None
-    # The branch's own commit, read only for a pull request with a state comment.
+    # The branch's own commit, read only for a pull request with a state comment or a clearance.
     branch_sha: str | None = None
+    # `reviewed-ok` was added after the head was pushed (ADR 0020). None: no label, or the order is unknown.
+    cleared: bool | None = None
 
     @property
     def attempts(self) -> int:
@@ -573,7 +575,7 @@ def look_up(facts: Facts, policy: Policy, now: datetime) -> tuple[str, str]:
     if leased(facts, policy, now):
         return "wait", "another sweep holds the repair lease"
 
-    if Label.REVIEWED_OK in facts.labels:
+    if facts.cleared:
         policy_verdict, why = "merge", f"{Label.REVIEWED_OK} label"
     else:
         upgrades = facts.upgrades or (Upgrade("?", "unknown"),)
@@ -584,7 +586,7 @@ def look_up(facts: Facts, policy: Policy, now: datetime) -> tuple[str, str]:
     if (
         facts.attempts >= policy.attempt_cap
         and not facts.updated
-        and Label.REVIEWED_OK not in facts.labels
+        and not facts.cleared
     ):
         return worst(
             policy_verdict, "escalate"
@@ -607,7 +609,7 @@ def look_up(facts: Facts, policy: Policy, now: datetime) -> tuple[str, str]:
     if (
         facts.plan_check
         and not PLAN_CLEAN.match(facts.plan or "")
-        and Label.REVIEWED_OK not in facts.labels
+        and not facts.cleared
     ):
         # A non-empty plan means merging changes infrastructure: drift or a behaviour change.
         # A missing one means nothing proves otherwise.
@@ -796,10 +798,51 @@ def fetch_pr(repo: str, number: int, atlantis: tuple[str, ...] = ()) -> Facts:
         pr = gh_json("pr", "view", str(number), "--repo", repo, "--json", PR_FIELDS)
     add_plan_description(repo, number, pr)
     facts = facts_from_json(repo, pr, atlantis)
-    if facts.state_comment:
+    reviewed = Label.REVIEWED_OK in facts.labels
+    if facts.state_comment or reviewed:
         facts = dataclasses.replace(facts, branch_sha=branch_head(facts))
         forget_unread_push(facts)
+    if reviewed:
+        facts = dataclasses.replace(facts, cleared=read_clearance(facts))
     return facts
+
+
+LABELLED_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(last: 100, itemTypes: [LABELED_EVENT]) {
+        nodes { ... on LabeledEvent { createdAt label { name } } }
+      }
+    }
+  }
+}"""
+
+
+def read_clearance(facts: Facts) -> bool | None:
+    """Whether the clearance is newer than the head; None when that cannot be told.
+
+    Both times are GitHub's own. Commit dates are not: whoever makes the commit sets them.
+    """
+    if not facts.head_confirmed:
+        return None
+    ref = urllib.parse.quote(f"refs/heads/{facts.head_ref}", safe="")
+    owner, name = facts.repo.split("/")
+    try:
+        push = gh_json("api", f"repos/{facts.head_repo}/activity?ref={ref}&per_page=1")[0]
+        if push["after"] != facts.head_sha:
+            return None
+        events = gh_json(
+            "api", "graphql", "-f", f"query={LABELLED_QUERY}",
+            "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={facts.number}",
+        )["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+        labelled = max(
+            datetime.fromisoformat(e["createdAt"]) for e in events if e["label"]["name"] == Label.REVIEWED_OK
+        )
+        # Whole seconds: within the same one the push may have come second.
+        return labelled > datetime.fromisoformat(push["timestamp"])
+    except (GhError, ValueError, LookupError, TypeError):
+        return None
 
 
 def forget_unread_push(facts: Facts) -> None:
@@ -858,6 +901,8 @@ def list_bot_prs(repo: str, policy: Policy) -> list[int]:
 
 def approve_and_merge(facts: Facts) -> tuple[bool, str]:
     """Approve, then merge with the fallbacks a protected repository needs."""
+    # Only the commit that was judged, not one pushed since.
+    pin = ("--match-head-commit", facts.head_sha) if facts.head_sha else ()
     gh(
         "pr",
         "review",
@@ -867,6 +912,8 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
         "--approve",
         check=False,
     )
+    # Auto-merge would take later pushes along, which a clearance does not cover.
+    auto = () if facts.cleared else ("--auto",)
     out = gh(
         "pr",
         "merge",
@@ -874,8 +921,9 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
         "--repo",
         facts.repo,
         "--squash",
-        "--auto",
+        *auto,
         "--delete-branch",
+        *pin,
         check=False,
     )
     if re.search(r"auto.?merge", out, re.I):
@@ -887,6 +935,7 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
             facts.repo,
             "--squash",
             "--delete-branch",
+            *pin,
             check=False,
         )
     after = gh_json(
@@ -909,16 +958,20 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
             gh("pr", "update-branch", str(facts.number), "--repo", facts.repo)
         except GhError as e:
             return False, f"not merged: BEHIND; update-branch failed: {e}"
+        if facts.cleared:
+            return False, f"behind base; branch updated, which needs `{Label.REVIEWED_OK}` again"
         return False, "behind base; branch updated, merges once checks pass"
     return False, f"not merged: {out or after['mergeStateStatus']}"
 
 
-def sync_labels(facts: Facts, verdict: str, reopened: bool, dry_run: bool) -> None:
-    """Make the engine's labels match the verdict. Only an update takes back an escalation (ADR 0018)."""
+def sync_labels(facts: Facts, verdict: str, reopened: bool, lapsed: bool, dry_run: bool) -> None:
+    """Make the labels match the verdict. Only an update takes back an escalation (ADR 0018) or a clearance."""
     wanted = VERDICT_LABEL.get(verdict)
     ours = {Label.REPAIRING, Label.GATED}
     if reopened and verdict not in ("hold", IGNORE):
         ours.add(Label.ESCALATED)
+    if lapsed:
+        ours.add(Label.REVIEWED_OK)
     add = {wanted} - facts.labels if wanted else set()
     remove = (facts.labels & ours) - ({wanted} if wanted else set())
     if not add and not remove or dry_run:
@@ -1110,8 +1163,21 @@ def escalate(facts: Facts, reason: str, dry_run: bool) -> None:
         escalated_head=facts.head_sha or None,
         note=f"Needs a human: {reason}\n\n"
         f"Once its checks are green and it has no conflicts, remove `{Label.ESCALATED}` and add "
-        f"`{Label.REVIEWED_OK}` to let the autopilot merge it.",
+        f"`{Label.REVIEWED_OK}` to let the autopilot merge it. The label counts for the current commit only.",
     )
+
+
+def explain_clearance(facts: Facts, dry_run: bool) -> None:
+    """Say in the state comment why a `reviewed-ok` label did not count."""
+    why = (
+        f"`{Label.REVIEWED_OK}` was added for an earlier commit and no longer counts. "
+        "Add it again to clear the current one."
+        if facts.cleared is False
+        else f"The autopilot could not tell which commit `{Label.REVIEWED_OK}` was added for, so it did not count."
+    )
+    note = facts.state_comment.get("note", "")
+    if why not in note:
+        write_state(facts, dry_run, note=f"{note}\n\n{why}".strip())
 
 
 # --- sweep ------------------------------------------------------------------------------------
@@ -1165,7 +1231,14 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
             # Not after a repair, which leaves its own note and clears `updated`.
             write_state(facts, args.dry_run, note="Updated since the escalation; the autopilot took it up again.")
 
-        sync_labels(facts, verdict, reopened, args.dry_run)
+        # A pause judges nothing, and a policy that merges anyway needs no clearance.
+        judged = not facts.is_draft and verdict not in ("hold", IGNORE, "merge")
+        lapsed = judged and facts.cleared is False
+        uncounted = judged and verdict == "escalate" and Label.REVIEWED_OK in facts.labels and not facts.cleared
+        if lapsed or uncounted:
+            explain_clearance(facts, args.dry_run)
+
+        sync_labels(facts, verdict, reopened, lapsed, args.dry_run)
         progress(
             f"  [{i}/{len(numbers)}] #{number} "
             f"{paint(verdict, VERDICT_COLOURS.get(verdict, '0'), sys.stderr)} -> {outcome}"

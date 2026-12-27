@@ -116,11 +116,11 @@ class TestDecide(unittest.TestCase):
         self.assertEqual(self.verdict(pr(state_comment={"attempts": 2, "escalated_head": None})), "escalate")
 
     def test_human_clearance_merges_a_major(self):
-        facts = pr(upgrades=(Upgrade("x", "major"),), labels=frozenset({Label.REVIEWED_OK}))
+        facts = pr(upgrades=(Upgrade("x", "major"),), labels=frozenset({Label.REVIEWED_OK}), cleared=True)
         self.assertEqual(self.verdict(facts), "merge")
 
     def test_human_clearance_does_not_merge_a_red_pr(self):
-        facts = pr(labels=frozenset({Label.REVIEWED_OK}), checks_failing=("build",))
+        facts = pr(labels=frozenset({Label.REVIEWED_OK}), cleared=True, checks_failing=("build",))
         self.assertEqual(self.verdict(facts), "repair")
 
     def test_attempt_cap_escalates(self):
@@ -164,7 +164,7 @@ class TestDecide(unittest.TestCase):
         self.assertEqual(self.verdict(pr(plan="1 project, 1 with changes, 0 with no changes, 0 failed")), "merge")
 
     def test_human_clearance_overrides_a_non_empty_plan(self):
-        facts = pr(labels=frozenset({Label.REVIEWED_OK}), plan_check=True,
+        facts = pr(labels=frozenset({Label.REVIEWED_OK}), cleared=True, plan_check=True,
                    plan="1 project, 1 with changes, 0 with no changes, 0 failed")
         self.assertEqual(self.verdict(facts), "merge")
 
@@ -713,15 +713,40 @@ class FakePullRequest:
         self.author, self.state, self.draft = "app/renovate", "OPEN", False
         self.labels, self.comment, self.checks = set(), None, "FAILURE"
         self.update, self.mergeable, self.plan = "patch", "MERGEABLE", False
+        self.clock = self.pushed_at = 0
+        self.labelled_at, self.calls, self.api_down = None, [], False
+        self.pushes = None  # what the activity API answers, when not the truth
+        self.before_merge = lambda: None
         self.__dict__.update(fields)
+
+    def stamp(self, seconds) -> str:
+        return (datetime(2026, 1, 1) + timedelta(seconds=seconds)).isoformat() + "Z"
+
+    def review(self):
+        """A human adds the clearance."""
+        self.clock += 1
+        self.labels.add(Label.REVIEWED_OK)
+        self.labelled_at = self.clock
 
     def push(self, sha, visible=True, checks="SUCCESS"):
         """`visible=False` is the lag: the branch has the commit, the pull request does not show it yet."""
-        self.branch = sha
+        self.clock += 1
+        self.branch, self.pushed_at = sha, self.clock
         if visible:
             self.head, self.checks = sha, checks
 
     def gh(self, *args, check=True):
+        self.calls.append(args)
+        if args[0] == "api" and ("/activity?" in args[1] or args[1] == "graphql"):
+            if self.api_down:
+                raise GhError("HTTP 502")
+            if args[1] != "graphql":
+                pushes = [{"after": self.branch, "timestamp": self.stamp(self.pushed_at)}]
+                return json.dumps(pushes if self.pushes is None else self.pushes)
+            nodes = [{"createdAt": self.stamp(self.clock), "label": {"name": "other"}}]
+            if self.labelled_at is not None:
+                nodes.insert(0, {"createdAt": self.stamp(self.labelled_at), "label": {"name": Label.REVIEWED_OK}})
+            return json.dumps({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": nodes}}}}})
         if args[:2] == ("pr", "view"):
             rollup = [{"name": "ci", "status": "COMPLETED", "conclusion": self.checks}] if self.checks else []
             if self.checks == "PENDING":
@@ -739,6 +764,10 @@ class FakePullRequest:
                 if self.comment else [],
             })
         if args[:2] == ("pr", "merge"):
+            self.before_merge()
+            pinned = args[args.index("--match-head-commit") + 1] if "--match-head-commit" in args else self.branch
+            if pinned != self.branch:
+                return "Head branch was modified. Review and try the merge again."
             self.state = "MERGED"
         elif args[:2] == ("pr", "edit"):
             for flag, label in zip(args, args[1:]):
@@ -755,12 +784,13 @@ class FakePullRequest:
             return self.branch
         return ""
 
-    def sweep(self, policy=POLICY, agent=None) -> str:
+    def sweep(self, policy=POLICY, agent=None, dry_run=False) -> str:
         """The verdict of one sweep. `agent` is called as the repair agent and returns its outcome."""
         def run_agent(*_):
             return json.dumps({"outcome": agent(), "summary": "s"})
 
-        args = mock.Mock(dry_run=False, agent="agent" if agent else "")
+        self.calls = []
+        args = mock.Mock(dry_run=dry_run, agent="agent" if agent else "")
         with mock.patch("pr_autopilot.gh", side_effect=self.gh), \
                 mock.patch("pr_autopilot.run_agent", side_effect=run_agent), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -961,7 +991,7 @@ class TestHumanClearance(unittest.TestCase):
     @staticmethod
     def clear(p):
         p.labels.discard(Label.ESCALATED)
-        p.labels.add(Label.REVIEWED_OK)
+        p.review()
 
     def capped(self, **fields):
         """Escalated at the cap on a green commit: the last repair reported a fix, but it cannot vouch for it."""
@@ -988,7 +1018,7 @@ class TestHumanClearance(unittest.TestCase):
 
     def test_it_takes_both_labels(self):
         p = self.capped()
-        p.labels.add(Label.REVIEWED_OK)
+        p.review()
         self.assertEqual(self.resweep(p), "escalate")
         p.labels = set()
         self.assertEqual(self.resweep(p), "escalate")
@@ -1045,6 +1075,169 @@ class TestHumanClearance(unittest.TestCase):
                 p.checks, p.mergeable = "SUCCESS", "MERGEABLE"
                 self.clear(p)
                 self.assertEqual(p.sweep(), "merge")
+
+
+class TestReviewedCommit(unittest.TestCase):
+    """ADR 0020: `reviewed-ok` clears the commit it was added on. Every update here is a major one."""
+
+    def reviewed(self, **fields):
+        p = FakePullRequest(**{"update": "major", "checks": "SUCCESS", **fields})
+        p.review()
+        return p
+
+    def assert_lapsed(self, p):
+        self.assertEqual(p.state, "OPEN")
+        self.assertNotIn(Label.REVIEWED_OK, p.labels)
+        self.assertIn("no longer counts", p.comment)
+
+    def test_an_unchanged_commit_merges(self):
+        p = self.reviewed(checks="PENDING")
+        self.assertEqual(p.sweep(), "wait")
+        p.checks = "SUCCESS"
+        self.assertEqual(p.sweep(), "merge")
+        self.assertEqual(p.state, "MERGED")
+
+    def test_a_push_before_the_first_sweep_ends_it(self):
+        p = self.reviewed()
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+        self.assertIn(Label.ESCALATED, p.labels)
+
+    def test_a_push_after_a_sweep_that_counted_it_ends_it(self):
+        p = self.reviewed(checks="PENDING")
+        p.sweep()
+        p.push(NEW, checks="PENDING")
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_returning_to_the_reviewed_commit_does_not_revive_it(self):
+        p = self.reviewed()
+        p.push(NEW)
+        p.push(OLD)
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_a_push_in_the_same_second_ends_it(self):
+        p = self.reviewed()
+        p.push(NEW)
+        p.labelled_at = p.pushed_at
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_the_repair_agents_push_ends_it(self):
+        p = self.reviewed(checks="FAILURE")
+
+        def agent():
+            p.push(AGENT)
+            return "fixed"
+        self.assertEqual(p.sweep(agent=agent), "wait")
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_adding_it_again_clears_the_new_commit(self):
+        p = self.reviewed()
+        p.push(NEW)
+        p.sweep()
+        p.labels.discard(Label.ESCALATED)
+        p.review()
+        self.assertEqual(p.sweep(), "merge")
+        self.assertEqual(p.state, "MERGED")
+
+    def test_it_lapses_at_the_cap_too(self):
+        p = self.reviewed(checks="FAILURE", update="patch")
+
+        def agent():
+            p.push(AGENT)
+            return "fixed"
+        once = dataclasses.replace(POLICY, attempt_cap=1)
+        self.assertEqual(p.sweep(once, agent), "wait")
+        self.assertEqual(p.sweep(once), "escalate")
+        self.assert_lapsed(p)
+
+    def test_it_lapses_on_an_updated_escalation(self):
+        p = FakePullRequest(update="major", checks="SUCCESS")
+        self.assertEqual(p.sweep(), "escalate")
+        p.review()  # and forgets to remove the other label
+        self.assertEqual(p.sweep(), "escalate")
+        self.assertIn(Label.REVIEWED_OK, p.labels)
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_an_unknown_order_does_not_count(self):
+        for name, fields in {
+            "api down": dict(api_down=True),
+            "push not listed yet": dict(pushes=[{"after": NEW, "timestamp": "2026-01-01T00:00:00Z"}]),
+            "no pushes listed": dict(pushes=[]),
+            "no label event": dict(labelled_at=None),
+            "branch unreadable": dict(branch="HTTP 502"),
+        }.items():
+            with self.subTest(name):
+                p = self.reviewed()
+                p.__dict__.update(fields)
+                self.assertEqual(p.sweep(), "escalate")
+                self.assertEqual(p.state, "OPEN")
+                # It may still be good, so it stays for a sweep that can tell.
+                self.assertIn(Label.REVIEWED_OK, p.labels)
+                self.assertIn("could not tell", p.comment)
+                p.__dict__.update(api_down=False, pushes=None, labelled_at=1, branch=OLD)
+                p.labels.discard(Label.ESCALATED)
+                self.assertEqual(p.sweep(), "merge")
+
+    def test_a_lagging_head_is_not_the_reviewed_commit(self):
+        p = self.reviewed()
+        p.push(NEW, visible=False)
+        self.assertEqual(p.sweep(), "escalate")
+        self.assertEqual(p.state, "OPEN")
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "escalate")
+        self.assert_lapsed(p)
+
+    def test_a_push_during_the_merge_is_not_merged(self):
+        p = self.reviewed()
+        p.before_merge = lambda: p.push(NEW)
+        p.sweep()
+        self.assertEqual(p.state, "OPEN")
+
+    def test_a_clearance_never_arms_auto_merge(self):
+        # Auto-merge outlives the sweep and would take a later push along.
+        p = self.reviewed()
+        p.sweep()
+        merges = [a for a in p.calls if a[:2] == ("pr", "merge")]
+        self.assertTrue(merges)
+        self.assertNotIn("--auto", merges[0])
+
+    def test_a_pause_leaves_the_label_alone(self):
+        for name, (toggle, policy) in TestSweepSequences.PAUSES.items():
+            with self.subTest(pause=name):
+                p = self.reviewed()
+                p.push(NEW)
+                toggle(p, True)
+                p.sweep(policy)
+                self.assertIn(Label.REVIEWED_OK, p.labels)
+                self.assertIsNone(p.comment)
+                toggle(p, False)
+                self.assertEqual(p.sweep(), "escalate")
+                self.assert_lapsed(p)
+
+    def test_policy_merges_without_it(self):
+        p = self.reviewed(update="patch")
+        p.push(NEW)
+        self.assertEqual(p.sweep(), "merge")
+        self.assertEqual(p.state, "MERGED")
+
+    def test_a_dry_run_writes_nothing(self):
+        p = self.reviewed()
+        p.push(NEW)
+        self.assertEqual(p.sweep(dry_run=True), "escalate")
+        self.assertIn(Label.REVIEWED_OK, p.labels)
+        self.assertIsNone(p.comment)
+
+    def test_only_a_labelled_pull_request_costs_extra_calls(self):
+        p = FakePullRequest(checks="SUCCESS")
+        p.sweep()
+        self.assertFalse([a for a in p.calls if a[0] == "api"])
 
 
 class TestBotEntries(unittest.TestCase):
