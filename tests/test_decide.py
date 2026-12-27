@@ -720,6 +720,7 @@ class FakePullRequest:
         self.pushes = None  # what the activity API answers, when not the truth
         self.before_merge = lambda: None
         self.blocked, self.queue, self.auto_merge = False, False, None  # who enabled auto-merge
+        self.enabled_at = "2026-12-19T02:23:31Z"
         self.identity, self.outcome = "autopilot[bot]", None
         self.__dict__.update(fields)
 
@@ -777,7 +778,9 @@ class FakePullRequest:
                 "isDraft": self.draft, "labels": [{"name": l} for l in self.labels],
                 "mergeable": self.mergeable, "statusCheckRollup": rollup,
                 "mergeStateStatus": "BLOCKED" if self.blocked else "CLEAN",
-                "autoMergeRequest": self.auto_merge and {"enabledBy": {"login": self.auto_merge}},
+                "autoMergeRequest": self.auto_merge and {
+                    "enabledBy": {"login": self.auto_merge}, "enabledAt": self.enabled_at,
+                },
                 "headRefName": "renovate/x", "headRefOid": self.head,
                 "headRepository": {"name": "r"}, "headRepositoryOwner": {"login": "o"},
                 "comments": [{"url": "https://github.com/o/r/pull/1#issuecomment-42", "body": self.comment}]
@@ -1335,6 +1338,43 @@ class TestAutoMerge(unittest.TestCase):
         p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot", identity=None)
         p.sweep()
         self.assertEqual(p.auto_merge, "app/autopilot")
+        self.assertIn("HTTP 502", p.outcome)
+        self.assertFalse(any(call[:2] == ("pr", "review") for call in p.calls))
+
+    def test_failed_cancellation_stops_approval_and_repair(self):
+        for checks in ("SUCCESS", "FAILURE"):
+            with self.subTest(checks=checks):
+                p = FakePullRequest(checks=checks, blocked=True, auto_merge="app/autopilot")
+                gh = p.gh
+
+                def fail(*args, **kwargs):
+                    if "--disable-auto" in args:
+                        raise GhError("HTTP 502")
+                    return gh(*args, **kwargs)
+
+                p.gh = fail
+                p.sweep(agent=lambda: self.fail("repair dispatched"))
+                self.assertIn("HTTP 502", p.outcome)
+                self.assertFalse(any(call[:2] == ("pr", "review") for call in p.calls))
+                self.assertEqual(p.auto_merge, "app/autopilot")
+
+    def test_replaced_request_survives_recheck(self):
+        for owner, enabled_at in (("Zebradil", "2026-12-19T02:23:31Z"),
+                                  ("app/autopilot", "2026-12-19T02:23:32Z")):
+            with self.subTest(owner=owner):
+                p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot")
+                gh = p.gh
+
+                def replace(*args, **kwargs):
+                    if args[:2] == ("api", "graphql"):
+                        p.auto_merge, p.enabled_at = owner, enabled_at
+                    return gh(*args, **kwargs)
+
+                p.gh = replace
+                p.sweep()
+                self.assertEqual(p.auto_merge, owner)
+                self.assertIn("changed", p.outcome)
+                self.assertFalse(any(call[:2] == ("pr", "review") for call in p.calls))
 
     def test_a_person_named_like_the_app_leaves_its_auto_merge(self):
         p = FakePullRequest(checks="SUCCESS", blocked=True, auto_merge="app/autopilot", identity="Autopilot")

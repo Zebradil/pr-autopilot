@@ -170,8 +170,7 @@ class Facts:
     branch_sha: str | None = None
     # `reviewed-ok` was added after the head was pushed (ADR 0020). None: no label, or the order is unknown.
     cleared: bool | None = None
-    # Who switched auto-merge on, as `gh` spells it: "app/<slug>" for an App. "" when it is off.
-    auto_merge: str = ""
+    auto_merge: dict | None = None
 
     @property
     def attempts(self) -> int:
@@ -469,7 +468,7 @@ def facts_from_json(repo: str, pr: dict, atlantis: tuple[str, ...] = ()) -> Fact
             for c in pr.get("statusCheckRollup") or []
         ),
         plan=parse_plan(pr.get("comments"), atlantis),
-        auto_merge=((pr.get("autoMergeRequest") or {}).get("enabledBy") or {}).get("login") or "",
+        auto_merge=pr.get("autoMergeRequest"),
     )
 
 
@@ -958,21 +957,25 @@ def approve_and_merge(facts: Facts) -> tuple[bool, str]:
     return False, f"not merged: {out or after['mergeStateStatus']}"
 
 
-def disarm_auto_merge(facts: Facts) -> None:
-    """Switch off auto-merge that this App left on; versions up to 1.6 did when GitHub blocked a merge.
-
-    Anyone else's stays. So does ours when a sweep runs as a person: it could as well be their own click.
-    """
-    if not facts.auto_merge.startswith("app/"):
-        return
+def disarm_auto_merge(facts: Facts) -> str:
+    """Return a reason to stop the sweep for this PR if cleanup fails."""
+    request = facts.auto_merge or {}
+    owner = (request.get("enabledBy") or {}).get("login") or ""
+    if not owner.startswith("app/"):
+        return ""
     try:
         me = gh_json("api", "graphql", "-f", "query={viewer{login}}")["data"]["viewer"]["login"]
-        if bot_name(me) != bot_name(facts.auto_merge) or not me.endswith("[bot]"):
-            return
+        if bot_name(me) != bot_name(owner) or not me.endswith("[bot]"):
+            return ""
+        # GitHub cancels by PR ID alone. Recheck the owner and enabledAt as close to cancellation as possible.
+        current = gh_json("pr", "view", str(facts.number), "--repo", facts.repo, "--json", "autoMergeRequest")
+        if not request.get("enabledAt") or current["autoMergeRequest"] != request:
+            return "auto-merge request changed or lacks a timestamp, deferred to next sweep"
         gh("pr", "merge", str(facts.number), "--repo", facts.repo, "--disable-auto")
         progress(f"  #{facts.number}: switched off auto-merge left on by an earlier sweep")
     except (GhError, ValueError, LookupError, TypeError) as err:
-        progress(f"  #{facts.number}: auto-merge by {facts.auto_merge} is on, could not check or switch it off: {err}")
+        return f"could not check or switch off auto-merge by {owner}, deferred to next sweep: {err}"
+    return ""
 
 
 def sync_labels(facts: Facts, verdict: str, reopened: bool, lapsed: bool, dry_run: bool) -> None:
@@ -1210,9 +1213,13 @@ def sweep_repo(repo: str, numbers: list[int], policy: Policy, args) -> list[Resu
     for i, number in enumerate(numbers, 1):
         facts = fetch_pr(repo, number, policy.atlantis)
         verdict, reason = decide(facts, policy)
-        outcome = "no action"
         if verdict != IGNORE and not args.dry_run:
-            disarm_auto_merge(facts)
+            failure = disarm_auto_merge(facts)
+            if failure:
+                progress(f"  [{i}/{len(numbers)}] #{number} -> {failure}")
+                results.append(Result(repo, number, facts.title, verdict, reason, failure))
+                continue
+        outcome = "no action"
         # A draft is not judged yet, so its escalation stands until it is.
         reopened = Label.ESCALATED in facts.labels and facts.updated and not facts.is_draft
 
