@@ -3,5 +3,9 @@
   "extends": [
     "config:best-practices"
   ],
+  "github-actions": {
+    "description": "The dependency bot of Zebradil/pult updates these.",
+    "enabled": false
+  },
   "prHeader": "<!-- pr-autopilot:upgrades [{{#each upgrades}}{\"depName\":\"{{{depName}}}\",\"updateType\":\"{{{updateType}}}\",\"currentValue\":\"{{{currentValue}}}\",\"newValue\":\"{{{newValue}}}\",\"manager\":\"{{{manager}}}\"}{{#unless @last}},{{/unless}}{{/each}}] -->"
 }
